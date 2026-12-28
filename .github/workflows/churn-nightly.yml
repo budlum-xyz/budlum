@@ -15,6 +15,18 @@ name: Churn Nightly
 # Nothing ran either before. `ci.yml` runs `cargo test --lib` and the binaries, and an
 # integration target under `tests/` is not reached by either, so those invariants
 # were never checked by CI.
+#
+# The `rehearsal` jobs hold the same invariants on real processes: eight
+# validators with their own keys, three echo domains with their own producers,
+# and one long part of the native rehearsal each
+# (`budlum-tools testnet-rehearsal --local`):
+#
+# - `--network`: a lane below its quorum, crashes, a restored backup, a split
+#   network and load.
+# - `--doors`: every open door of the chain, from its own client.
+# - `--soak`: a thousand checkpoints in a row final on both lanes.
+#
+# `prepare` builds the programs and makes the keys once for all three.
 
 on:
   schedule:
@@ -72,3 +84,133 @@ jobs:
           set -euo pipefail
           cargo test --locked --test rehearsal 2>&1 | tee /tmp/rehearsal-fixtures.log
           grep -Eq '^test result: ok\. [1-9][0-9]* passed' /tmp/rehearsal-fixtures.log
+
+  prepare:
+    name: Programs and ceremony keys of the rehearsals
+    runs-on: ubuntu-24.04
+    # A run without cached ceremony keys makes them first (about two hours).
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install protoc
+        run: python3 .github/scripts/install_protoc.py
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
+        with:
+          toolchain: "1.97.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: network-rehearsal
+      - name: Build release binaries and tools
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin budlum-core --bin bud --bin budlum-faucet --bin budlum-indexer --bin budlum-gateway --bin budlum-light --bin budlum-domain-producer
+          cargo build --release --locked --manifest-path xtask/tools/Cargo.toml
+      # The rehearsals are watched by a real Prometheus. It is taken out of
+      # the image the local testnet pins, so there is one version and one digest
+      # to maintain, and before the ceremony keys, which can take hours.
+      - name: Prometheus from the pinned image
+        run: |
+          set -euo pipefail
+          image="$(awk '$1 == "image:" && $2 ~ /^prom\/prometheus:[^@]+@sha256:[0-9a-f]{64}$/ {print $2}' ops/testnet-local.yml)"
+          [ -n "$image" ] || { echo "::error::ops/testnet-local.yml pins no Prometheus image"; exit 1; }
+          container="$(docker create "$image")"
+          docker cp "$container:/bin/prometheus" target/release/prometheus
+          docker rm "$container" > /dev/null
+          target/release/prometheus --version
+      - name: Prepared ceremony keys
+        id: keys
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/budlum-ceremony-keys
+          key: ceremony-keys-${{ hashFiles('crates/budl/src/**', 'src/consensus/ldf/params.rs', 'src/consensus/ldf/sig.rs', 'src/consensus/ldf/leaf_rows.rs', 'src/consensus/ldf/work_key.rs', 'src/crypto/key_file.rs', 'src/crypto/primitives.rs', 'src/chain/genesis_ceremony.rs', 'src/domain/quorum_keys.rs', 'xtask/tools/src/testnet_rehearsal_keys.rs') }}
+      - name: Make the ceremony keys that are missing
+        run: |
+          set -euo pipefail
+          ./xtask/tools/target/release/budlum-tools testnet-rehearsal \
+            --prepare /tmp/budlum-ceremony-keys --bin-dir target/release
+      # Saved before the scenarios: a red scenario must not cost the next run
+      # the keys.
+      - name: Keep the ceremony keys for the next run
+        if: steps.keys.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/budlum-ceremony-keys
+          key: ${{ steps.keys.outputs.cache-primary-key }}
+      # One archive: an artifact of single files loses the mode bits.
+      - name: Pack the programs
+        run: |
+          set -euo pipefail
+          tar -czf /tmp/rehearsal-programs.tar.gz -C target/release \
+            budlum-core bud budlum-faucet budlum-indexer budlum-gateway budlum-light budlum-domain-producer prometheus \
+            -C "$PWD/xtask/tools/target/release" budlum-tools
+      - name: Hand the programs to the rehearsals
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rehearsal-programs
+          path: /tmp/rehearsal-programs.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  rehearsal:
+    name: Native rehearsal, ${{ matrix.scope }} (chain 45261)
+    needs: prepare
+    runs-on: ubuntu-24.04
+    strategy:
+      # One red part says nothing about the others.
+      fail-fast: false
+      matrix:
+        scope: [network, doors, soak]
+    # A thousand checkpoints are 5,000 blocks of three seconds and more. The
+    # alert conditions of a network drill have to clear (up to 100 blocks)
+    # before the next one starts.
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The programs of this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rehearsal-programs
+          path: /tmp/rehearsal-programs
+      - name: Unpack the programs
+        run: |
+          set -euo pipefail
+          mkdir -p target/release
+          tar -xzf /tmp/rehearsal-programs/rehearsal-programs.tar.gz -C target/release
+      - name: The ceremony keys of this run
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/budlum-ceremony-keys
+          key: ceremony-keys-${{ hashFiles('crates/budl/src/**', 'src/consensus/ldf/params.rs', 'src/consensus/ldf/sig.rs', 'src/consensus/ldf/leaf_rows.rs', 'src/consensus/ldf/work_key.rs', 'src/crypto/key_file.rs', 'src/crypto/primitives.rs', 'src/chain/genesis_ceremony.rs', 'src/domain/quorum_keys.rs', 'xtask/tools/src/testnet_rehearsal_keys.rs') }}
+          fail-on-cache-miss: true
+      # Below the limit of the job, so that a run out of time still leaves its
+      # report and logs.
+      - name: The rehearsal on the running chain
+        timeout-minutes: 335
+        env:
+          SCOPE: ${{ matrix.scope }}
+        run: |
+          set -euo pipefail
+          target/release/budlum-tools testnet-rehearsal \
+            --local "--$SCOPE" --bin-dir target/release --ceremony /tmp/budlum-ceremony-keys --report "target/testnet-$SCOPE-rehearsal.md"
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: testnet-${{ matrix.scope }}-rehearsal-report
+          path: target/testnet-${{ matrix.scope }}-rehearsal.md
+          if-no-files-found: warn
+      - name: Keep the node logs of a failed or stopped run
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: testnet-${{ matrix.scope }}-rehearsal-logs
+          path: |
+            target/testnet-rehearsal-logs/
+            /tmp/budlum-rehearsal-*/logs/*.log
+          if-no-files-found: warn

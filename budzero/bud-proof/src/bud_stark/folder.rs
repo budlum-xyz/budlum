@@ -5,6 +5,7 @@ use p3_matrix::stack::ViewPair;
 
 use crate::bud_stark::{PackedChallenge, PackedVal, StarkGenericConfig, Val};
 
+/// This type is exposed for the callers of `ProverConstraintFolder`.
 #[derive(Clone, Debug)]
 pub struct AuxWindow<T> {
     pub current: Vec<T>,
