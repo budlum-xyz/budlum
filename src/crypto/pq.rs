@@ -738,79 +738,48 @@ ml_dsa_set!(
     MLDSA87Signature
 );
 
-/// SLH-DSA for one parameter set.
-macro_rules! slh_dsa_set {
-    ($module:ident, $param:ty, $n:expr, $scheme:expr) => {
-        mod $module {
-            use super::PqError;
-            use slh_dsa::{Signature, SigningKey, VerifyingKey};
+/// SLH-DSA-SHAKE-256s, from the crate that compiles it.
+mod slh_shake_256s {
+    use super::{PqError, SchemeId};
+    use budlum_slh::SlhError;
 
-            /// This constant is exposed for the parent module in this file, which
-            /// answers each scheme's seed length.
-            ///
-            /// `sk_seed || sk_prf || pk_seed`.
-            pub const SEED_LEN: usize = 3 * $n;
+    /// `sk_seed || sk_prf || pk_seed`.
+    pub(super) use budlum_slh::SEED_LEN;
 
-            fn key_from_seed(seed: &[u8]) -> Result<SigningKey<$param>, PqError> {
-                if seed.len() != SEED_LEN {
-                    return Err(PqError::SeedLength {
-                        scheme: $scheme,
-                        expected: SEED_LEN,
-                        got: seed.len(),
-                    });
-                }
-                let (sk_seed, rest) = seed.split_at($n);
-                let (sk_prf, pk_seed) = rest.split_at($n);
-                Ok(SigningKey::<$param>::slh_keygen_internal(
-                    sk_seed, sk_prf, pk_seed,
-                ))
-            }
-
-            pub(super) fn public_key(seed: &[u8]) -> Result<Vec<u8>, PqError> {
-                let sk = key_from_seed(seed)?;
-                let vk: &VerifyingKey<$param> = sk.as_ref();
-                Ok(vk.to_vec())
-            }
-
-            pub(super) fn sign(
-                seed: &[u8],
-                message: &[u8],
-                ctx: &[u8],
-                rnd: Option<&[u8]>,
-            ) -> Result<Vec<u8>, PqError> {
-                if rnd.is_some_and(|r| r.len() != $n) {
-                    return Err(PqError::Signing);
-                }
-                let sk = key_from_seed(seed)?;
-                let sig = sk
-                    .try_sign_with_context(message, ctx, rnd)
-                    .map_err(|_| PqError::Signing)?;
-                Ok(sig.to_vec())
-            }
-
-            pub(super) fn verify(
-                public_key: &[u8],
-                message: &[u8],
-                ctx: &[u8],
-                signature: &[u8],
-            ) -> Result<bool, PqError> {
-                let vk = VerifyingKey::<$param>::try_from(public_key)
-                    .map_err(|_| PqError::MalformedPublicKey)?;
-                let Ok(sig) = Signature::<$param>::try_from(signature) else {
-                    return Ok(false);
-                };
-                Ok(vk.try_verify_with_context(message, ctx, &sig).is_ok())
-            }
+    fn refused(error: SlhError, seed: &[u8]) -> PqError {
+        match error {
+            SlhError::SeedLength => PqError::SeedLength {
+                scheme: SchemeId::SLH_DSA_SHAKE_256S,
+                expected: SEED_LEN,
+                got: seed.len(),
+            },
+            SlhError::MalformedPublicKey => PqError::MalformedPublicKey,
+            SlhError::Signing => PqError::Signing,
         }
-    };
-}
+    }
 
-slh_dsa_set!(
-    slh_shake_256s,
-    slh_dsa::Shake256s,
-    32,
-    super::SchemeId::SLH_DSA_SHAKE_256S
-);
+    pub(super) fn public_key(seed: &[u8]) -> Result<Vec<u8>, PqError> {
+        budlum_slh::public_key(seed).map_err(|e| refused(e, seed))
+    }
+
+    pub(super) fn sign(
+        seed: &[u8],
+        message: &[u8],
+        ctx: &[u8],
+        rnd: Option<&[u8]>,
+    ) -> Result<Vec<u8>, PqError> {
+        budlum_slh::sign(seed, message, ctx, rnd).map_err(|e| refused(e, seed))
+    }
+
+    pub(super) fn verify(
+        public_key: &[u8],
+        message: &[u8],
+        ctx: &[u8],
+        signature: &[u8],
+    ) -> Result<bool, PqError> {
+        budlum_slh::verify(public_key, message, ctx, signature).map_err(|e| refused(e, &[]))
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -828,20 +797,20 @@ mod tests {
         let scheme = SchemeId::ML_DSA_87;
         let registry = SchemeStatusRegistry::genesis();
         let pk = and_role_ml_dsa_public_key(&seed(7)).unwrap();
-        let sig = and_role_ml_dsa_sign(&seed(7), MSG, ctx::TX_V9, &[0u8; 32]).unwrap();
+        let sig = and_role_ml_dsa_sign(&seed(7), MSG, ctx::TX_V10, &[0u8; 32]).unwrap();
         assert_eq!(pk.len(), public_key_len(scheme).unwrap());
         assert_eq!(sig.len(), signature_len(scheme).unwrap());
         assert_eq!(
-            verify_and_role_in(&registry, &pk, MSG, ctx::TX_V9, &sig),
+            verify_and_role_in(&registry, &pk, MSG, ctx::TX_V10, &sig),
             Ok(())
         );
         assert_eq!(
-            verify(scheme, &pk, MSG, ctx::TX_V9, &sig),
+            verify(scheme, &pk, MSG, ctx::TX_V10, &sig),
             Err(PqError::RoleNotPermitted(scheme))
         );
         for backend in [MlDsaBackend::RustCrypto, MlDsaBackend::Libcrux] {
             assert_eq!(
-                verify_ml_dsa_single(backend, scheme, &pk, MSG, ctx::TX_V9, &sig),
+                verify_ml_dsa_single(backend, scheme, &pk, MSG, ctx::TX_V10, &sig),
                 Ok(true)
             );
         }
@@ -850,8 +819,8 @@ mod tests {
     #[test]
     fn the_two_ml_dsa_libraries_sign_identically_for_the_account_policy_context() {
         let rnd = [0x5Au8; 32];
-        let a = and_role_ml_dsa_sign(&seed(3), MSG, ctx::TX_V9, &rnd).unwrap();
-        let b = ml_dsa_sign_libcrux(SchemeId::ML_DSA_87, &seed(3), MSG, ctx::TX_V9, &rnd).unwrap();
+        let a = and_role_ml_dsa_sign(&seed(3), MSG, ctx::TX_V10, &rnd).unwrap();
+        let b = ml_dsa_sign_libcrux(SchemeId::ML_DSA_87, &seed(3), MSG, ctx::TX_V10, &rnd).unwrap();
         assert_eq!(
             a, b,
             "same seed, context and randomness give the same bytes"
@@ -863,17 +832,17 @@ mod tests {
         let registry = SchemeStatusRegistry::genesis();
         let pk = and_role_ml_dsa_public_key(&seed(1)).unwrap();
         let other = and_role_ml_dsa_public_key(&seed(2)).unwrap();
-        let sig = and_role_ml_dsa_sign(&seed(1), MSG, ctx::TX_V9, &[0u8; 32]).unwrap();
+        let sig = and_role_ml_dsa_sign(&seed(1), MSG, ctx::TX_V10, &[0u8; 32]).unwrap();
         assert_eq!(
-            verify_and_role_in(&registry, &pk, MSG, ctx::BLOCK_V6, &sig),
+            verify_and_role_in(&registry, &pk, MSG, ctx::EVIDENCE_V2, &sig),
             Err(PqError::RoleNotPermitted(SchemeId::ML_DSA_87))
         );
         assert_eq!(
-            verify_and_role_in(&registry, &pk, b"other", ctx::TX_V9, &sig),
+            verify_and_role_in(&registry, &pk, b"other", ctx::TX_V10, &sig),
             Err(PqError::Rejected)
         );
         assert_eq!(
-            verify_and_role_in(&registry, &other, MSG, ctx::TX_V9, &sig),
+            verify_and_role_in(&registry, &other, MSG, ctx::TX_V10, &sig),
             Err(PqError::Rejected)
         );
     }
@@ -882,7 +851,7 @@ mod tests {
     fn empty_long_and_unregistered_contexts_are_refused() {
         let registry = SchemeStatusRegistry::genesis();
         let pk = and_role_ml_dsa_public_key(&seed(1)).unwrap();
-        let sig = and_role_ml_dsa_sign(&seed(1), MSG, ctx::TX_V9, &[0u8; 32]).unwrap();
+        let sig = and_role_ml_dsa_sign(&seed(1), MSG, ctx::TX_V10, &[0u8; 32]).unwrap();
         assert_eq!(
             verify_and_role_in(&registry, &pk, MSG, b"", &sig),
             Err(PqError::EmptyContext)
@@ -905,11 +874,11 @@ mod tests {
             Err(PqError::RoleNotPermitted(SchemeId::ML_DSA_87))
         );
         assert_eq!(
-            ml_dsa_sign(SchemeId::ML_DSA_87, &seed(1), MSG, ctx::TX_V9, &[0u8; 32]),
+            ml_dsa_sign(SchemeId::ML_DSA_87, &seed(1), MSG, ctx::TX_V10, &[0u8; 32]),
             Err(PqError::RoleNotPermitted(SchemeId::ML_DSA_87))
         );
         assert_eq!(
-            verify(SchemeId::ML_DSA_87, &pk, MSG, ctx::TX_V9, &sig),
+            verify(SchemeId::ML_DSA_87, &pk, MSG, ctx::TX_V10, &sig),
             Err(PqError::RoleNotPermitted(SchemeId::ML_DSA_87))
         );
     }
@@ -932,11 +901,11 @@ mod tests {
             Err(PqError::Unsupported(id)) if id == burned
         ));
         assert!(matches!(
-            ml_dsa_sign(burned, &seed(1), MSG, ctx::TX_V9, &[0u8; 32]),
+            ml_dsa_sign(burned, &seed(1), MSG, ctx::TX_V10, &[0u8; 32]),
             Err(PqError::Unsupported(id)) if id == burned
         ));
         assert_eq!(
-            verify(burned, &[], MSG, ctx::TX_V9, &[]),
+            verify(burned, &[], MSG, ctx::TX_V10, &[]),
             Err(PqError::UnknownScheme(burned))
         );
     }
@@ -944,11 +913,11 @@ mod tests {
     #[test]
     fn unknown_schemes_and_non_signature_families_are_refused() {
         assert_eq!(
-            verify(SchemeId(0x7777), &[], MSG, ctx::TX_V9, &[]),
+            verify(SchemeId(0x7777), &[], MSG, ctx::TX_V10, &[]),
             Err(PqError::UnknownScheme(SchemeId(0x7777)))
         );
         assert!(matches!(
-            verify(SchemeId::ED25519, &[0u8; 32], MSG, ctx::TX_V9, &[0u8; 64]),
+            verify(SchemeId::ED25519, &[0u8; 32], MSG, ctx::TX_V10, &[0u8; 64]),
             Err(PqError::Unsupported(_))
         ));
     }
@@ -979,20 +948,26 @@ mod tests {
         let rnd = [1u8; 32];
         let pk = reference_ml_dsa_87::public_key(&seed(4));
         assert_eq!(pk, and_role_ml_dsa_public_key(&seed(4)).unwrap());
-        let sig = reference_ml_dsa_87::sign(&seed(4), MSG, ctx::TX_V9, &rnd).unwrap();
+        let sig = reference_ml_dsa_87::sign(&seed(4), MSG, ctx::TX_V10, &rnd).unwrap();
         assert_eq!(
             sig,
-            and_role_ml_dsa_sign(&seed(4), MSG, ctx::TX_V9, &rnd).unwrap()
+            and_role_ml_dsa_sign(&seed(4), MSG, ctx::TX_V10, &rnd).unwrap()
         );
-        assert!(reference_ml_dsa_87::verify(&pk, MSG, ctx::TX_V9, &sig));
+        assert!(reference_ml_dsa_87::verify(&pk, MSG, ctx::TX_V10, &sig));
         assert!(!reference_ml_dsa_87::verify(
             &pk,
             b"another message",
-            ctx::TX_V9,
+            ctx::TX_V10,
             &sig
         ));
         assert_eq!(
-            verify_and_role_in(&SchemeStatusRegistry::genesis(), &pk, MSG, ctx::TX_V9, &sig),
+            verify_and_role_in(
+                &SchemeStatusRegistry::genesis(),
+                &pk,
+                MSG,
+                ctx::TX_V10,
+                &sig
+            ),
             Ok(())
         );
     }
@@ -1005,16 +980,16 @@ mod tests {
         let scheme = SchemeId::SLH_DSA_SHAKE_256S;
         let seed = vec![9u8; slh_dsa_seed_len(scheme).unwrap()];
         let pk = slh_dsa_public_key(scheme, &seed).unwrap();
-        let sig = slh_dsa_sign(scheme, &seed, MSG, ctx::AUTH_POLICY_V1, None).unwrap();
+        let sig = slh_dsa_sign(scheme, &seed, MSG, ctx::AUTH_POLICY_V2, None).unwrap();
         assert_eq!(pk.len(), public_key_len(scheme).unwrap());
         assert_eq!(sig.len(), signature_len(scheme).unwrap());
-        assert_eq!(verify(scheme, &pk, MSG, ctx::AUTH_POLICY_V1, &sig), Ok(()));
+        assert_eq!(verify(scheme, &pk, MSG, ctx::AUTH_POLICY_V2, &sig), Ok(()));
         assert_eq!(
-            verify(scheme, &pk, MSG, ctx::TX_V9, &sig),
+            verify(scheme, &pk, MSG, ctx::TX_V10, &sig),
             Err(PqError::Rejected)
         );
         assert_eq!(
-            verify(scheme, &pk, b"another message", ctx::AUTH_POLICY_V1, &sig),
+            verify(scheme, &pk, b"another message", ctx::AUTH_POLICY_V2, &sig),
             Err(PqError::Rejected)
         );
     }
@@ -1031,7 +1006,7 @@ mod tests {
                 Err(PqError::SeedLength { .. })
             ));
             assert!(matches!(
-                slh_dsa_sign(scheme, &seed, MSG, ctx::AUTH_POLICY_V1, None),
+                slh_dsa_sign(scheme, &seed, MSG, ctx::AUTH_POLICY_V2, None),
                 Err(PqError::SeedLength { .. })
             ));
         }
@@ -1045,10 +1020,10 @@ mod tests {
         let scheme = SchemeId::SLH_DSA_SHAKE_256S;
         let seed = vec![5u8; slh_dsa_seed_len(scheme).unwrap()];
         let pk = slh_dsa_public_key(scheme, &seed).unwrap();
-        let sig = slh_dsa_sign(scheme, &seed, MSG, ctx::AUTH_POLICY_V1, None).unwrap();
+        let sig = slh_dsa_sign(scheme, &seed, MSG, ctx::AUTH_POLICY_V2, None).unwrap();
         let mut registry = SchemeStatusRegistry::genesis();
         assert_eq!(
-            verify_in(&registry, scheme, &pk, MSG, ctx::AUTH_POLICY_V1, &sig),
+            verify_in(&registry, scheme, &pk, MSG, ctx::AUTH_POLICY_V2, &sig),
             Ok(())
         );
         for to in [SchemeStatus::Deprecated, SchemeStatus::Disabled] {
@@ -1057,7 +1032,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(
-            verify_in(&registry, scheme, &pk, MSG, ctx::AUTH_POLICY_V1, &sig),
+            verify_in(&registry, scheme, &pk, MSG, ctx::AUTH_POLICY_V2, &sig),
             Err(PqError::SchemeNotVerifiable(scheme))
         );
     }

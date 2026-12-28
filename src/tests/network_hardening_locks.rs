@@ -177,7 +177,7 @@ mod tests {
         );
         assert_eq!(
             crate::network::protocol::MAX_MESSAGE_SIZE,
-            10 * 1024 * 1024,
+            11 * 1024 * 1024,
             "MAX_MESSAGE_SIZE moved; re-check that the gossipsub cap is still \
              the value the rest of the protocol assumes"
         );
@@ -502,26 +502,30 @@ mod tests {
         );
     }
 
-    /// The continuation of a sync round stays on the channel it started on.
+    /// Sync data on a topic is nobody's answer: this node asks for headers
+    /// and blocks over `/sync` and hears the answer there.
     ///
-    /// A `Headers` batch that arrives over `/sync` is answered with a
-    /// `GetBlocksRange` over `/sync` to the same peer. The gossip `Headers`
-    /// arm used to publish its follow-up `GetBlocksRange` to the topic, where
-    /// it was ignored like the opening request. Gossip `Headers` is not a
-    /// reply this node asked for, so the arm validates and scores, and the
-    /// follow-up is issued over `/sync` if it is issued at all.
+    /// The gossip arms used to check up to ten megabytes for whoever sent
+    /// them, open a sync round on headers anyone can write, pay the sender in
+    /// reputation and pass the message on to the whole mesh.
     #[test]
-    fn sync_continuation_does_not_leave_the_peer_bound_channel() {
+    fn sync_data_on_a_topic_starts_nothing() {
         let arm = arm_between(
             NODE_RS,
-            "NetworkMessage::Headers(headers) => {",
+            "| NetworkMessage::BlocksByHeight(_) => {",
             "NetworkMessage::GetBlocksRange { from, to } => {",
         );
         let code: String = code_lines(arm).into_iter().map(|(_, l)| l + "\n").collect();
-        assert!(
-            !code.contains("gossipsub.publish("),
-            "the gossip Headers arm must not publish a GetBlocksRange to the topic"
-        );
+        for work in [
+            "self.chain",
+            "request_headers_from_peer",
+            "publish(",
+            "report_good_behavior",
+        ] {
+            assert!(!code.contains(work), "the arm must not reach `{work}`");
+        }
+        assert!(code.contains("MessageAcceptance::Ignore"));
+        assert!(code.contains("report_bad_behavior("));
     }
 
     /// A gossip block that is ahead of us, or forks from us, is checked
