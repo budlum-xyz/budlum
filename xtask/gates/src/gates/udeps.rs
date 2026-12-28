@@ -125,14 +125,14 @@ pub fn self_test() -> Result<String, String> {
     ];
     if parsed != expected {
         return Err(format!(
-            "BOZUK PARSE: beklenen={expected:?} gelen={parsed:?}"
+            "BROKEN PARSE: expected={expected:?} got={parsed:?}"
         ));
     }
     // A tool that died before producing a report must not read as clean. The
     // check runs through `run` so the canary measures the gate, not the
     // parser in isolation.
     let dir = crate::gates::rust_literals::exclusive_scratch_dir("budlum-gates-udeps")?;
-    let broken = dir.join("bozuk.txt");
+    let broken = dir.join("broken.txt");
     std::fs::write(
         &broken,
         "error: no such command: `udeps`\n\nView all installed commands with `cargo --list`\n",
