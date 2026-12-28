@@ -268,7 +268,7 @@ fn verify_single_qc(
             })?;
     }
 
-    if signed_stake.saturating_mul(3) <= total_stake.saturating_mul(2) {
+    if !crate::consensus::quorum_math::has_strict_two_thirds(signed_stake, total_stake) {
         return Err(AdapterError::ConsensusRule {
             rule: format!(
                 "HotStuff {phase} QC signed stake {signed_stake}/{total_stake} does not exceed 2/3"
@@ -279,8 +279,7 @@ fn verify_single_qc(
 }
 
 /// Domain-separation tag for HotStuff/Jolteon pacemaker timeout votes.
-/// WIRING: exposed for external `HotStuff` pacemaker timeout signers and verifiers.
-pub const DOMAIN_HOTSTUFF_TIMEOUT: &[u8] = b"BDLM_HOTSTUFF_TIMEOUT_V1";
+const DOMAIN_HOTSTUFF_TIMEOUT: &[u8] = b"BDLM_HOTSTUFF_TIMEOUT_V1";
 
 /// Canonical timeout-vote signing digest binding `(network, epoch, view, high_qc_view)`.
 ///
@@ -377,7 +376,9 @@ pub use faults::{
 };
 
 #[cfg(test)]
-pub(crate) use tests::{hotstuff_fault_test_fixture, sign_hotstuff_equivocation_proof};
+pub(crate) use tests::{
+    hotstuff_evidence_at_height, hotstuff_fault_test_fixture, sign_hotstuff_equivocation_proof,
+};
 
 /// External finality adapter for linear chained BFT (`HotStuff` 3-chain rule).
 pub struct HotStuffThreeChainAdapter {
@@ -392,11 +393,10 @@ fn min_signers_for_quorum<I: IntoIterator<Item = u64>>(weights: I, total_stake: 
     sorted.sort_unstable_by(|a, b| b.cmp(a));
     let mut acc = 0u128;
     let mut count = 0u64;
-    let two_thirds = total_stake.saturating_mul(2);
     for w in sorted {
         acc = acc.saturating_add(u128::from(w));
         count = count.saturating_add(1);
-        if acc.saturating_mul(3) > two_thirds {
+        if crate::consensus::quorum_math::has_strict_two_thirds(acc, total_stake) {
             return count;
         }
     }
@@ -740,7 +740,7 @@ impl ExternalFinalityAdapter for HotStuffThreeChainAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
@@ -820,8 +820,8 @@ mod tests {
     ) {
         let mut keys = Vec::new();
         let mut members = Vec::new();
-        for _ in 0..4 {
-            let ek = KeyPair::generate().expect("ed25519 keypair");
+        for i in 0..4 {
+            let ek = KeyPair::from_seed(&[0x70 + i; 32]).expect("ed25519 keypair");
             members.push(HotStuffValidator {
                 ed25519_pubkey: ek.public_key_bytes(),
                 voting_weight: 100,
@@ -871,6 +871,53 @@ mod tests {
             submitter,
         };
         (PinnedHotStuffCommittee { epoch, members }, keys, bundle, ev)
+    }
+
+    /// A finalized 3-chain of the fixture committee whose first block sits at
+    /// `height`.
+    pub fn hotstuff_evidence_at_height(
+        network: &str,
+        epoch: u64,
+        keys: &[KeyPair],
+        height: u64,
+        submitter: Address,
+    ) -> RawConsensusEvidence {
+        let b0 = make_block(network, epoch, height, height, 1, [0x10; 32], 0x21);
+        let b1 = make_block(
+            network,
+            epoch,
+            height + 1,
+            height + 1,
+            2,
+            b0.block_hash,
+            0x31,
+        );
+        let b2 = make_block(
+            network,
+            epoch,
+            height + 2,
+            height + 2,
+            3,
+            b1.block_hash,
+            0x41,
+        );
+        let bundle = HotStuffThreeChainEvidence {
+            prepare_qc: sign_qc(network, &b0, keys, 3),
+            precommit_qc: sign_qc(network, &b1, keys, 3),
+            commit_qc: sign_qc(network, &b2, keys, 3),
+            prepare_block: b0.clone(),
+            precommit_block: b1,
+            commit_block: b2,
+        };
+        RawConsensusEvidence {
+            adapter: AdapterId::from_name(ADAPTER_NAME),
+            evidence_version: EVIDENCE_VERSION,
+            network: network.to_string(),
+            payload: encode_hotstuff_evidence(&bundle).expect("encode"),
+            declared_height: b0.height,
+            declared_root: b0.state_root,
+            submitter,
+        }
     }
 
     pub fn sign_hotstuff_equivocation_proof(
@@ -974,7 +1021,7 @@ mod tests {
         ));
 
         // 3. Forgery: sub-supermajority (2 of 4 = 50% <= 2/3) on precommit QC.
-        let mut sub_quorum = bundle.clone();
+        let mut sub_quorum = bundle;
         sub_quorum.precommit_qc.signatures.truncate(2);
         let mut sub_ev = golden.clone();
         sub_ev.payload = encode_hotstuff_evidence(&sub_quorum).expect("encode");
@@ -1136,5 +1183,19 @@ mod tests {
             &golden,
             bundle.prepare_block.parent_hash,
         );
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let (pinned, _, _, golden) = hotstuff_fixture();
+        let policy = VerificationPolicy::strict(1_010);
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::HotStuffQc {
+                network: golden.network.clone(),
+                committee: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

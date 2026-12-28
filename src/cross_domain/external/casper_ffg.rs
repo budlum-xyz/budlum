@@ -59,11 +59,11 @@ use super::spec::{
 pub const CASPER_FFG_ADAPTER_NAME: &str = "casper-ffg-epoch-finality-v1";
 
 /// Vote digest domain-separation tag.
-pub const CASPER_FFG_VOTE_TAG: &[u8] = b"BDLM_CASPER_FFG_V1";
+pub(crate) const CASPER_FFG_VOTE_TAG: &[u8] = b"BDLM_CASPER_FFG_V1";
 
 const ADAPTER_VERSION: u32 = 1;
 /// Canonical wire version for Casper FFG checkpoint finality payloads.
-pub const FFG_EVIDENCE_VERSION: u32 = 1;
+pub(crate) const FFG_EVIDENCE_VERSION: u32 = 1;
 /// Two adjacent justified checkpoints, so the adapter always reports depth `2`.
 const FINALITY_DEPTH: u64 = 2;
 const PAYLOAD_MAGIC: &[u8; 8] = b"BDLMCF01";
@@ -163,8 +163,8 @@ impl PinnedFfgCommittee {
 
     /// Smallest stake strictly exceeding two thirds: `floor(2 * total / 3) + 1`.
     #[must_use]
-    pub fn threshold_stake(&self) -> u128 {
-        (self.total_stake().saturating_mul(2)) / 3 + 1
+    pub(crate) fn threshold_stake(&self) -> u128 {
+        crate::consensus::quorum_math::strict_two_thirds_threshold(self.total_stake())
     }
 }
 
@@ -475,11 +475,10 @@ fn min_signers_for_quorum<I: IntoIterator<Item = u64>>(weights: I, total_stake: 
     sorted.sort_unstable_by(|a, b| b.cmp(a));
     let mut acc = 0u128;
     let mut count = 0u64;
-    let two_thirds = total_stake.saturating_mul(2);
     for w in sorted {
         acc = acc.saturating_add(u128::from(w));
         count = count.saturating_add(1);
-        if acc.saturating_mul(3) > two_thirds {
+        if crate::consensus::quorum_math::has_strict_two_thirds(acc, total_stake) {
             return count;
         }
     }
@@ -776,7 +775,8 @@ impl CasperFfgAdapter {
             domain: DomainKey::from_parts(&self.descriptor.id, &evidence.network),
             height: parsed.source_epoch,
             state_root: parsed.source_root,
-            finalized_at: parsed.source_epoch,
+            // The source checkpoint became final when the target was justified.
+            finalized_at: parsed.target_epoch,
             time_unit: TimeUnit::Epoch,
             security: SecurityBacking::SignatureSet {
                 scheme,
@@ -885,7 +885,8 @@ impl ExternalFinalityAdapter for CasperFfgAdapter {
 
 /// Encode a canonical Casper FFG two-epoch finality payload.
 ///
-/// WIRING: wire encoder for `CasperFfgAdapter` payloads used by `intake.rs` and tests.
+/// Convenience: the writer half of the evidence format, for a relayer outside
+/// this tree. The chain only reads it.
 #[must_use]
 pub fn encode_ffg_payload(
     source_epoch: u64,
@@ -930,7 +931,7 @@ pub fn encode_ffg_payload(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
@@ -1657,5 +1658,20 @@ mod tests {
 
         // 4. Empty/whitespace network must be refused.
         assert!(CasperFfgAdapter::new("   ", &skewed_committee, None).is_err());
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let (signers, pinned) = signers();
+        let golden = evidence_with(&signers, 3, 3);
+        let policy = policy();
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::CasperFfg {
+                network: golden.network.clone(),
+                committee: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }
