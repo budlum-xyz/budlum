@@ -180,7 +180,7 @@ jobs:
           # silently, and it surfaced once the gate became fail-closed.
           #
           #
-          # The fix is scanning crate by crate. Each of the eight members is a real
+          # The fix is scanning crate by crate. Each of the seven members is a real
           # package; their reports are merged and passed through a single gate, so a
           # crate being skipped without being scanned is noticed too.
           cd budzero
@@ -188,7 +188,7 @@ jobs:
           # Same staleness, second workspace: budzero/target carries the same
           # cached dep-info trap as the root build above.
           cargo clean
-          for crate in bud-compiler bud-vm bud-isa bud-state bud-proof bud-pul bud-cli verifier-registry; do
+          for crate in bud-compiler bud-vm bud-isa bud-state bud-proof bud-pul bud-cli; do
             set +e
             # cargo-geiger wants an ABSOLUTE path: given a relative one
             # it says "is not an absolute path. Please provide an absolute path."
@@ -197,7 +197,7 @@ jobs:
             status2=$?
             set -e
             cat "/tmp/geiger-$crate.txt"
-            if [ "$status2" -ne 0 ] && ! grep -qE '(budlum-core|bud-[a-z]+|verifier-registry) [0-9]' "/tmp/geiger-$crate.txt"; then
+            if [ "$status2" -ne 0 ] && ! grep -qE '(budlum-core|bud-[a-z]+) [0-9]' "/tmp/geiger-$crate.txt"; then
               echo "cargo-geiger ($crate) died with $status2 without completing the scan:" >&2
               echo "there is not a single first-party line in the report." >&2
               exit "$status2"

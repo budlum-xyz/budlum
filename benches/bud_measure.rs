@@ -19,7 +19,8 @@
 //! the repository's own `src` and `docs` are the corpus, which holds code
 //! and documents only: a class with no file in the corpus is reported as
 //! not measured, never estimated. `BUD_MEASURE_UPLOAD_MB` sets the size of
-//! the upload measured (100 by default).
+//! the upload measured (100 by default). With `--speed` the report ends
+//! after the speed targets.
 //!
 //! # What is measured and what is not
 //!
@@ -39,14 +40,21 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::time::Instant;
 
+use budlum_core::bud::bof1::Object;
 use budlum_core::bud::client;
 use budlum_core::bud::content_id::ContentId;
+use budlum_core::bud::custody::prove_segment_root;
 use budlum_core::bud::embed::{embed_mark, read_mark, EmbeddedLink};
+use budlum_core::bud::frame::{stream_object_frames, BudFrame};
 use budlum_core::bud::limits::{BudLimits, Profile};
-use budlum_core::bud::pipeline::committed_symbols;
-use budlum_core::bud::pipeline::ObjectRecord;
-use budlum_core::bud::placement::{Class, Directory, Holder};
+use budlum_core::bud::meter::Meter;
+use budlum_core::bud::pipeline::{committed_symbols, ObjectRecord, PipelineError, SpacePlan};
+use budlum_core::bud::placement::{Class, Directory, Durability, Holder};
+use budlum_core::bud::qr::layout::{render_png, OpticalLayout, RasterKind};
 use budlum_core::bud::registry::{BudRegistry, Registered};
+use budlum_core::bud::segment::{commit_object, Segmentation};
+use budlum_core::bud::stream::{view_stream, SegmentFetch};
+use budlum_core::bud::text::{read_text_stream, write_text_stream};
 use budlum_core::bud::BudParams;
 use budlum_core::core::hash::hash_fields_bytes;
 
@@ -235,6 +243,42 @@ fn codec_ratios(files: &[PathBuf]) {
             jpeg.0
         );
     }
+    println!();
+}
+
+/// What coding costs: the time a file of at most 16 KiB takes from bytes to
+/// payload, and the time the trial that keeps a block raw takes on a block.
+fn coding_time(files: &[PathBuf]) {
+    let contents: Vec<Vec<u8>> = files.iter().filter_map(|p| std::fs::read(p).ok()).collect();
+    let small: Vec<&Vec<u8>> = contents.iter().filter(|c| c.len() <= 16 << 10).collect();
+    let started = Instant::now();
+    let coded: u64 = small
+        .iter()
+        .map(|c| len64(bud_codec::select(c).payload.len()))
+        .sum();
+    let select_time = started.elapsed();
+    let block = usize::try_from(bud_codec::MAX_BLOCK_BYTES).unwrap_or(usize::MAX);
+    let blocks: Vec<&[u8]> = contents.iter().flat_map(|c| c.chunks(block)).collect();
+    let started = Instant::now();
+    let raw = blocks
+        .iter()
+        .filter(|b| bud_codec::incompressible(b))
+        .count();
+    let trial_time = started.elapsed();
+    println!("## Coding time");
+    println!();
+    println!("| Row | Count | Time each |");
+    println!("| --- | --- | --- |");
+    println!(
+        "| Files up to 16 KiB, coded to {coded} bytes | {} | {} us |",
+        small.len(),
+        select_time.as_micros() / (small.len().max(1) as u128)
+    );
+    println!(
+        "| Trial of a block, {raw} kept raw | {} | {} us |",
+        blocks.len(),
+        trial_time.as_micros() / (blocks.len().max(1) as u128)
+    );
     println!();
 }
 
@@ -699,6 +743,314 @@ fn state_per_object() {
     println!();
 }
 
+/// The rows of the speed targets: `(row, measured, target, met)`.
+type Speed = (String, String, String, bool);
+
+/// The best of three runs, in seconds, and what the last one gave.
+fn best<T>(mut work: impl FnMut() -> T) -> (f64, T) {
+    let mut run = || {
+        let started = Instant::now();
+        let out = work();
+        (started.elapsed().as_secs_f64(), out)
+    };
+    let (first, _) = run();
+    let (second, _) = run();
+    let (third, out) = run();
+    (first.min(second).min(third), out)
+}
+
+/// An upload under `class`, and the proven source symbols its holders answer
+/// a view with. Returns the seconds of the upload and of the view.
+fn there_and_back(content: &[u8], class: Durability) -> (f64, f64) {
+    let bad = |what: &str, e: &dyn std::fmt::Debug| -> ! { fail(&format!("{what}: {e:?}")) };
+    let profile = Profile::P0;
+    let plan = SpacePlan::of(&profile, &BudParams::NEW_CHAIN, 0, class)
+        .unwrap_or_else(|e| bad("space", &e));
+    let spool = spool_dir("speed");
+    let source: &[u8] = content;
+    let prepare = || {
+        client::prepare_upload_stream(&source, None, plan, &BudLimits::default(), &spool)
+            .unwrap_or_else(|e| bad("upload", &e))
+    };
+    let (upload, _) = best(|| {
+        prepare()
+            .for_each_segment(|_, _, _| Ok(()))
+            .unwrap_or_else(|e| bad("upload", &e))
+    });
+    let up = prepare();
+    let mut segments = Vec::new();
+    up.for_each_segment(|_, coded, _| {
+        segments.push(coded.to_vec());
+        Ok(())
+    })
+    .unwrap_or_else(|e| bad("upload", &e));
+    let (record, roots) = up.record().unwrap_or_else(|e| bad("record", &e));
+    let seg = Segmentation::new(record.object_len, &profile)
+        .unwrap_or_else(|| fail("the object has no segments"));
+    let answers: Vec<SegmentFetch> = segments
+        .iter()
+        .enumerate()
+        .map(|(at, symbols)| {
+            let segment = len64(at);
+            let path = prove_segment_root(&roots, at).unwrap_or_else(|| fail("no segment path"));
+            let hint = up.segment_hint(segment);
+            let share = client::Share {
+                mobile: false,
+                segment,
+                first_esi: 0,
+                symbols: seg
+                    .source_symbols(segment)
+                    .and_then(|k| u32::try_from(k).ok())
+                    .unwrap_or_else(|| fail("no source symbols")),
+                holder: [1; 32],
+            };
+            let items = client::Cutter::new(symbols, &path, hint.as_ref())
+                .cut(&share)
+                .unwrap_or_else(|e| bad("share", &e));
+            SegmentFetch {
+                symbols: Vec::new(),
+                items: items.into_iter().flatten().collect(),
+                roots: roots
+                    .get(at)
+                    .map(|root| (*root, path))
+                    .into_iter()
+                    .collect(),
+            }
+        })
+        .collect();
+    let mut view = f64::MAX;
+    for _ in 0..3 {
+        let mut answers = answers.clone().into_iter();
+        let mut out = Vec::with_capacity(content.len());
+        let started = Instant::now();
+        view_stream(&record, None, &mut out, |_| {
+            answers.next().ok_or(PipelineError::TooLarge)
+        })
+        .unwrap_or_else(|e| bad("view", &e));
+        view = view.min(started.elapsed().as_secs_f64());
+        if out != content {
+            fail("a view lost a bit");
+        }
+    }
+    drop(up);
+    let _ = std::fs::remove_dir_all(&spool);
+    (upload, view)
+}
+
+/// A large object through every way in and out, against the digest of it.
+fn large_objects(rows: &mut Vec<Speed>) {
+    const MIB: usize = 64;
+    let content = pseudo(MIB << 20, b"bud-measure speed");
+    let rate = |seconds: f64| MIB as f64 / seconds;
+    let (digest, _) = best(|| ContentId::public(&content));
+    for (class, least) in [
+        (Durability::Kale, 52.0),
+        (Durability::Denge, 65.0),
+        (Durability::Yalin, 65.0),
+    ] {
+        let (upload, view) = there_and_back(&content, class);
+        rows.push((
+            format!("Upload of {MIB} MiB, {class:?}"),
+            format!("{:.0} MiB/s", rate(upload)),
+            format!("{least:.0} MiB/s"),
+            rate(upload) >= least,
+        ));
+        if class == Durability::Kale {
+            // The view used to code the whole space again, as an upload did:
+            // 3 851 ms for 100 MiB on such a computer.
+            rows.push((
+                format!("View of {MIB} MiB from its source symbols"),
+                format!(
+                    "{:.0} MiB/s, {:.2} of the upload",
+                    rate(view),
+                    view / upload
+                ),
+                "78 MiB/s, three times the 26 before".to_owned(),
+                rate(view) >= 78.0,
+            ));
+        }
+    }
+    let object = Object::raw_public(&content)
+        .encode()
+        .unwrap_or_else(|e| fail(&format!("object: {e:?}")));
+    let len = len64(object.len());
+    let mut text = Vec::new();
+    let mut ways: Vec<(&str, f64)> = Vec::new();
+    let (seconds, ()) = best(|| {
+        text.clear();
+        write_text_stream(&mut object.as_slice(), len, &mut text)
+            .map(drop)
+            .unwrap_or_else(|e| fail(&format!("text: {e:?}")));
+    });
+    ways.push(("Object to text", seconds));
+    // The buffer is kept from run to run: a page the system hands out for the
+    // first time is not the reader's work.
+    let mut back = Vec::new();
+    let (seconds, ()) = best(|| {
+        back.clear();
+        read_text_stream(text.as_slice(), &mut back, &mut Meter::for_object(1 << 30))
+            .map(drop)
+            .unwrap_or_else(|e| fail(&format!("text: {e:?}")));
+    });
+    if back != object {
+        fail("a text lost a bit");
+    }
+    ways.push(("Text to object", seconds));
+    for (way, seconds) in ways {
+        rows.push((
+            format!("{way}, {MIB} MiB"),
+            format!(
+                "{:.0} MiB/s, {:.1} digests",
+                rate(seconds),
+                seconds / digest
+            ),
+            "two digests of the content".to_owned(),
+            seconds <= 2.0 * digest,
+        ));
+    }
+    frame_stream(&object, digest, rows);
+}
+
+/// The frame stream of an object, written and read back.
+fn frame_stream(object: &[u8], digest: f64, rows: &mut Vec<Speed>) {
+    let len = len64(object.len());
+    let bad = |e: &dyn std::fmt::Debug| -> ! { fail(&format!("frames: {e:?}")) };
+    let commitment = commit_object(object, &Profile::P0).unwrap_or_else(|| fail("no commitment"));
+    let write = || {
+        let mut wires = Vec::new();
+        stream_object_frames(&mut &*object, len, &Profile::P0, 0, |frame| {
+            wires.push(frame.encode_wire());
+            Ok(())
+        })
+        .unwrap_or_else(|e| bad(&e));
+        wires
+    };
+    let (written, wires) = best(write);
+    let mut back = Vec::new();
+    let (read, whole) = best(|| {
+        back.clear();
+        let mut meter = Meter::new(1 << 30, len64(wires.len()));
+        for wire in &wires {
+            let frame = BudFrame::decode_wire(wire, &mut meter).unwrap_or_else(|e| bad(&e));
+            back.extend(frame.into_symbol().data);
+        }
+        // The last symbol of a segment is filled up; a segment here is whole
+        // but the last one.
+        back.truncate(object.len());
+        commit_object(&back, &Profile::P0) == Some(commitment)
+    });
+    if !whole || back != object {
+        fail("a frame stream lost a bit");
+    }
+    for (way, seconds) in [
+        ("Object to frame stream", written),
+        ("Frame stream to object", read),
+    ] {
+        rows.push((
+            format!("{way}, {} MiB", len >> 20),
+            format!(
+                "{:.0} MiB/s, {:.1} digests",
+                (len >> 20) as f64 / seconds,
+                seconds / digest
+            ),
+            "two digests of the content".to_owned(),
+            seconds <= 2.0 * digest,
+        ));
+    }
+}
+
+/// Small objects, and dense QR pictures on four cores.
+fn small_and_dense(files: &[PathBuf], rows: &mut Vec<Speed>) {
+    let small = pseudo(100, b"bud-measure small");
+    let (_, view) = there_and_back(&small, Durability::Kale);
+    rows.push((
+        "View of 100 bytes".to_owned(),
+        format!("{:.0} us", view * 1e6),
+        "1 000 us".to_owned(),
+        view < 1e-3,
+    ));
+    let contents: Vec<Vec<u8>> = files
+        .iter()
+        .filter_map(|p| std::fs::read(p).ok())
+        .filter(|c| c.len() <= 16 << 10)
+        .collect();
+    let (seconds, _) = best(|| {
+        contents
+            .iter()
+            .map(|c| bud_codec::select(c).payload.len())
+            .sum::<usize>()
+    });
+    let each = seconds * 1e3 / contents.len().max(1) as f64;
+    rows.push((
+        "Codec step of a file up to 16 KiB".to_owned(),
+        format!("{each:.2} ms"),
+        "10 ms, a third of the 30 ms before".to_owned(),
+        each <= 10.0,
+    ));
+
+    let layout = OpticalLayout {
+        planes: 3,
+        tiles_x: 4,
+        tiles_y: 4,
+        module_px: 1,
+        qr_version: 40,
+    };
+    let object = pseudo(layout.symbols() * 2_911, b"bud-measure pictures");
+    let mut wires = Vec::new();
+    stream_object_frames(
+        &mut object.as_slice(),
+        len64(object.len()),
+        &Profile::P0,
+        0,
+        |frame| {
+            wires.push(frame.encode_wire());
+            Ok(())
+        },
+    )
+    .unwrap_or_else(|e| fail(&format!("frames: {e:?}")));
+    const EACH: u32 = 4;
+    let draw = || {
+        for _ in 0..EACH {
+            render_png(&layout, RasterKind::Dense, &wires)
+                .map(drop)
+                .unwrap_or_else(|e| fail(&format!("picture: {e:?}")));
+        }
+    };
+    let (seconds, ()) = best(|| {
+        std::thread::scope(|cores| {
+            for _ in 0..4 {
+                cores.spawn(draw);
+            }
+        });
+    });
+    let rate = f64::from(4 * EACH) / seconds;
+    rows.push((
+        "Dense QR pictures, 3 planes of 4 by 4, four cores".to_owned(),
+        format!("{rate:.1} a second"),
+        "10 a second".to_owned(),
+        rate >= 10.0,
+    ));
+}
+
+/// Every speed target this repository can measure on one computer.
+fn speed_targets(files: &[PathBuf]) {
+    let mut rows = Vec::new();
+    small_and_dense(files, &mut rows);
+    large_objects(&mut rows);
+    println!("## Speed targets");
+    println!();
+    println!("The best of three runs. A camera's rate and the machine's are not here:");
+    println!("`bud storage qr-measure` and `qrv-corpus` measure those.");
+    println!();
+    println!("| Row | Measured | Target | Met |");
+    println!("| --- | --- | --- | --- |");
+    for (row, measured, target, met) in rows {
+        let met = if met { "yes" } else { "no" };
+        println!("| {row} | {measured} | {target} | {met} |");
+    }
+    println!();
+}
+
 fn main() {
     let args: Vec<PathBuf> = std::env::args()
         .skip(1)
@@ -721,6 +1073,11 @@ fn main() {
     println!("Corpus: {} files under {}.", files.len(), names.join(", "));
     println!();
     codec_ratios(&files);
+    coding_time(&files);
+    speed_targets(&files);
+    if std::env::args().any(|a| a == "--speed") {
+        return;
+    }
     upload_cost();
     embedded_link();
     state_per_object();
