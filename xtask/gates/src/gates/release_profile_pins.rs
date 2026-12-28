@@ -16,6 +16,13 @@
 //! scalars, and a line scanner keeps the gate inside the zero-dependency
 //! trust boundary (the same trade the clippy-extra gate documents for its
 //! JSON).
+//!
+//! A crate that is its own workspace root does not inherit that table: the
+//! execution workers, the contracts for other chains and the mobile core are
+//! each built from their own manifest. How they unwind and how they are
+//! stripped is their own business, but arithmetic that wraps in silence is
+//! not acceptable in any of them, so every such manifest has to turn the
+//! overflow checks on itself.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -91,24 +98,131 @@ fn check(manifest: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Every manifest below `dir` that is built as a workspace root of its own:
+/// one with a `[workspace]` table, or one that keeps its own lockfile.
+/// Build output and hidden directories are not source and are skipped.
+fn own_root_manifests(dir: &Path, found: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("{} could not be listed: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{} could not be listed: {e}", dir.display()))?;
+        let kind = entry
+            .file_type()
+            .map_err(|e| format!("{}: {e}", entry.path().display()))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if kind.is_dir() {
+            if name.starts_with('.') || name == "target" || name == "node_modules" {
+                continue;
+            }
+            own_root_manifests(&entry.path(), found)?;
+        } else if name == "Cargo.toml" {
+            let path = entry.path();
+            let text = fs::read_to_string(&path)
+                .map_err(|e| format!("{} could not be read: {e}", path.display()))?;
+            let has_table = text.lines().any(|line| line.trim() == "[workspace]");
+            if has_table || dir.join("Cargo.lock").is_file() {
+                found.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A workspace root of its own has to turn the overflow checks on.
+fn check_overflow(manifest: &str) -> Result<(), String> {
+    let on = release_profile_lines(manifest)?.iter().any(|line| {
+        line.split_once('=')
+            .is_some_and(|(k, v)| k.trim() == "overflow-checks" && v.trim() == "true")
+    });
+    if on {
+        Ok(())
+    } else {
+        Err(String::from(
+            "its [profile.release] does not set overflow-checks = true, so its release build \
+             wraps in silence where its tests panic.",
+        ))
+    }
+}
+
 /// Runs the gate against the repository root.
 ///
 /// # Errors
 ///
 /// Returns `Err` when `Cargo.toml` is unreadable, carries no
-/// `[profile.release]` table, or any pinned field is missing or changed.
+/// `[profile.release]` table, or any pinned field is missing or changed, and
+/// when a crate that is its own workspace root leaves the overflow checks off.
 pub fn run(root: &Path) -> Result<String, String> {
     let manifest = fs::read_to_string(root.join("Cargo.toml"))
         .map_err(|e| format!("Cargo.toml could not be read: {e}"))?;
     check(&manifest)?;
-    Ok(String::from(
-        "release profile pins held: overflow-checks, panic, lto, codegen-units, strip.",
+    let mut manifests = Vec::new();
+    own_root_manifests(root, &mut manifests)?;
+    manifests.sort();
+    let mut bad = Vec::new();
+    for path in &manifests {
+        let text = fs::read_to_string(path)
+            .map_err(|e| format!("{} could not be read: {e}", path.display()))?;
+        if let Err(e) = check_overflow(&text) {
+            let shown = path.strip_prefix(root).unwrap_or(path);
+            bad.push(format!("{}: {e}", shown.display()));
+        }
+    }
+    if !bad.is_empty() {
+        return Err(bad.join("\n"));
+    }
+    Ok(format!(
+        "release profile pins held: overflow-checks, panic, lto, codegen-units, strip; \
+         overflow checks on in {} workspace root(s).",
+        manifests.len()
     ))
 }
 
 /// A fresh scratch directory for the staged-copy canaries.
 fn staged_dir() -> Result<PathBuf, String> {
     crate::gates::rust_literals::exclusive_scratch_dir("release-profile-pins")
+}
+
+/// A crate that is its own root is held to the overflow checks, whether it
+/// says so with a table or with a lockfile, and build output is not source.
+fn own_root_canaries(tmp: &Path) -> Result<(), String> {
+    let own = tmp.join("worker");
+    let built = tmp.join("target");
+    let staged = fs::create_dir_all(&own)
+        .and_then(|()| fs::create_dir_all(&built))
+        .and_then(|()| fs::write(built.join("Cargo.toml"), "[workspace]\n"));
+    if let Err(e) = staged {
+        return Err(format!("cannot stage fixture: {e}"));
+    }
+    let off = "[profile.release]\npanic = \"unwind\"\n";
+    let on = "[profile.release]\noverflow-checks = true\npanic = \"unwind\"\n";
+    let own_cases = [
+        (format!("[workspace]\n{off}"), false, false),
+        (String::from("[workspace]\n"), false, false),
+        (format!("[workspace]\n{on}"), false, true),
+        (String::from(off), false, true), // a member: the root's table rules
+        (String::from(off), true, false),
+        (String::from(on), true, true),
+    ];
+    for (manifest, lockfile, passes) in own_cases {
+        let written = fs::write(own.join("Cargo.toml"), &manifest).and_then(|()| {
+            if lockfile {
+                fs::write(own.join("Cargo.lock"), "version = 4\n")
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(e) = written {
+            return Err(format!("cannot stage fixture: {e}"));
+        }
+        if run(tmp).is_ok() != passes {
+            return Err(format!(
+                "canary: a separate root (lockfile: {lockfile}) must {}:\n{manifest}",
+                if passes { "pass" } else { "be refused" }
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Staged-copy canaries: the hardened manifest passes, and every tampered
@@ -134,6 +248,11 @@ pub fn self_test() -> Result<String, String> {
     if let Err(e) = run(&tmp) {
         let _ = fs::remove_dir_all(&tmp);
         return Err(format!("canary: the hardened manifest must pass, got: {e}"));
+    }
+
+    if let Err(e) = own_root_canaries(&tmp) {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(e);
     }
 
     // One tampered value per field.
@@ -236,6 +355,11 @@ mod tests {
             );
             assert!(check(&bad).is_err(), "{key} must be pinned to {expected}");
         }
+    }
+
+    #[test]
+    fn the_self_test_holds() {
+        assert_eq!(self_test().map(|_| ()), Ok(()));
     }
 
     #[test]

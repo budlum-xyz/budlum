@@ -7,8 +7,8 @@ pub struct SyncCodec;
 
 /// Largest `/sync` request accepted. Control requests are kilobyte sized.
 const MAX_SYNC_REQUEST_BYTES: usize = 1024 * 1024;
-/// Largest `/sync` response accepted.
-const MAX_SYNC_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
+/// Largest `/sync` response accepted: one frame.
+const MAX_SYNC_RESPONSE_BYTES: usize = super::protocol::MAX_MESSAGE_SIZE;
 
 /// Read a whole frame of at most `limit` bytes, refusing a longer one.
 ///

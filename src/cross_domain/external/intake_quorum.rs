@@ -120,9 +120,10 @@ pub struct QuorumRound {
     pub opened_at: u64,
     /// Submitter-independent [`RawConsensusEvidence::substance_digest`] values
     /// already answered with [`RoundState::AgreedRefusal`] at this height,
-    /// bounded by `MAX_REFUSED_SUBSTANCES_PER_ROUND`. Prevents rotating
+    /// the newest `MAX_REFUSED_SUBSTANCES_PER_ROUND` of them. Prevents rotating
     /// prover addresses from reopening a refused round with identical payload
-    /// bytes while still letting genuinely distinct evidence start a fresh vote.
+    /// bytes while still letting genuinely distinct evidence, and any evidence
+    /// that verifies, go on with the vote.
     #[serde(default)]
     pub refused_substances: Vec<[u8; 32]>,
 }
@@ -303,9 +304,13 @@ impl QuorumRounds {
             // An AgreedRefusal answers the consensus substance that was
             // submitted, independent of which bonded address carried it.
             // Rotating submitter addresses on the same refused payload
-            // stays closed; genuinely distinct evidence at the same height
-            // reopens a fresh vote while preserving the bounded refusal
-            // memory up to MAX_REFUSED_SUBSTANCES_PER_ROUND.
+            // stays closed while it is refused; genuinely distinct evidence
+            // at the same height reopens the vote. So does evidence that
+            // verifies now, whatever was said of the same bytes before: a
+            // refusal can come from the clock or the version window, and
+            // provers who carried a proof too early would otherwise bar it
+            // for everybody. The claims already given stay in the round, or
+            // provers refusing their own bytes could wipe them every time.
             use subtle::ConstantTimeEq;
             let seen_digest = round
                 .entries
@@ -316,19 +321,13 @@ impl QuorumRounds {
                 .iter()
                 .any(|s| bool::from(s.ct_eq(&substance)));
             if matches!(round.state, RoundState::AgreedRefusal { .. })
-                && !seen_digest
-                && !seen_substance
-                && round.refused_substances.len() < MAX_REFUSED_SUBSTANCES_PER_ROUND
+                && (verified.is_ok() || (!seen_digest && !seen_substance))
             {
-                let carried = std::mem::take(&mut round.refused_substances);
-                *round = QuorumRound {
-                    domain,
-                    height,
-                    state: RoundState::Open,
-                    entries: Vec::new(),
-                    opened_at: local_height,
-                    refused_substances: carried,
-                };
+                round
+                    .entries
+                    .retain(|e| matches!(e.answer, Answer::Claim(_)));
+                round.state = RoundState::Open;
+                round.opened_at = local_height;
             } else if !matches!(round.state, RoundState::Open) {
                 return Err(RoundError::RoundClosed {
                     state: state_name(&round.state).to_string(),
@@ -477,8 +476,13 @@ impl QuorumRounds {
                         .refused_substances
                         .iter()
                         .any(|s| bool::from(s.ct_eq(&sub)));
-                    if !already && round.refused_substances.len() < MAX_REFUSED_SUBSTANCES_PER_ROUND
-                    {
+                    if !already {
+                        // The oldest is forgotten when the list is full. A
+                        // full list that closed the round would let its
+                        // authors close the height.
+                        if round.refused_substances.len() >= MAX_REFUSED_SUBSTANCES_PER_ROUND {
+                            round.refused_substances.remove(0);
+                        }
                         round.refused_substances.push(sub);
                     }
                 }
@@ -540,14 +544,56 @@ impl QuorumRounds {
     /// Sweeps rounds older than [`ROUND_RETENTION_BLOCKS`]. Called from the
     /// same block-commit hook that drives the registry clock.
     ///
-    /// A `Disputed` round is evidence - who disputed
-    /// what - and the challenge game can resolve it far later than the
-    /// retention window. Sweeping it erased the record while the domain
-    /// stayed Faulted. Disputed rounds are kept until they resolve.
+    /// A `Disputed` round is evidence of why its domain is faulted, so it
+    /// stays for as long as the domain does (`Self::close_disputes`).
     pub fn sweep(&mut self, local_height: u64) {
         self.rounds.retain(|_, round| {
             matches!(round.state, RoundState::Disputed)
                 || local_height.saturating_sub(round.opened_at) <= ROUND_RETENTION_BLOCKS
+        });
+    }
+
+    /// Drop the disputed rounds of a domain that is no longer faulted: it was
+    /// readmitted or retired. The history of the domain keeps the reason, and
+    /// a readmitted domain may answer for the disputed height again.
+    pub(crate) fn close_disputes(&mut self, domain: &DomainKey) {
+        self.rounds.retain(|key, round| {
+            key.domain != *domain || !matches!(round.state, RoundState::Disputed)
+        });
+    }
+
+    /// Forget the rule and the rounds of a domain registered anew: the seats
+    /// and the answers were those of provers that are gone.
+    pub(super) fn forget(&mut self, domain: &DomainKey) {
+        self.policies.remove(domain);
+        self.rounds.retain(|key, _| key.domain != *domain);
+    }
+
+    /// Forget the agreement at `height`: what it agreed on was withdrawn from
+    /// the book, and the height is open to the claim that is true.
+    pub(crate) fn reopen(&mut self, domain: &DomainKey, height: u64) {
+        let key = RoundKey {
+            domain: *domain,
+            height,
+        };
+        if self
+            .rounds
+            .get(&key)
+            .is_some_and(|round| matches!(round.state, RoundState::AgreedClaim { .. }))
+        {
+            self.rounds.remove(&key);
+        }
+    }
+
+    /// Drop the rounds of a domain that still take votes: its policy changed,
+    /// and answers gathered under one threshold are not counted under another.
+    pub(super) fn restart_votes(&mut self, domain: &DomainKey) {
+        self.rounds.retain(|key, round| {
+            key.domain != *domain
+                || matches!(
+                    round.state,
+                    RoundState::AgreedClaim { .. } | RoundState::Disputed
+                )
         });
     }
 
@@ -576,10 +622,7 @@ impl QuorumRounds {
 ///
 /// Maps an adapter error to the answer kind the quorum counts: a refusal about
 /// the *claim* participates, while a failure about the *prover or transport* does not.
-///
-/// Convenience: pub so the intake side can refuse against the same
-/// per-domain round cap the quorum enforces in this module.
-pub const MAX_OPEN_ROUNDS_PER_DOMAIN: usize = 64;
+pub(crate) const MAX_OPEN_ROUNDS_PER_DOMAIN: usize = 64;
 
 /// Maximum `Open` rounds one prover may hold in a single domain before its own
 /// solo rounds are recycled, preserving at least half the pool for peers.
@@ -724,6 +767,56 @@ mod tests {
             }
             other => panic!("expected agreement, got {other:?}"),
         }
+    }
+
+    /// A refusal quorum closes a height only for as long as nothing verifies
+    /// there, and it never takes back a claim that was given.
+    #[test]
+    fn refusals_neither_wipe_claims_nor_bar_what_verifies_later() {
+        let mut rounds = QuorumRounds::default();
+        rounds.set_policy(key(), policy(2));
+        let good = Ok(attestation([7; 32], 5));
+        let bad = Err(AdapterError::Crypto {
+            what: "forged certificate".into(),
+        });
+        let carry = |prover: u8, payload: u8| {
+            let mut e = evidence(prover, 5);
+            e.payload = vec![payload];
+            e.declared_root = [payload; 32];
+            e
+        };
+        rounds
+            .submit(key(), &carry(1, 1), &good, 100)
+            .expect("first claim");
+        // More refused payloads than the list holds, the honest one first.
+        for payload in 1..=(u8::try_from(MAX_REFUSED_SUBSTANCES_PER_ROUND).unwrap() + 3) {
+            rounds
+                .submit(key(), &carry(8, payload), &bad, 100)
+                .expect("refusal");
+            let state = rounds
+                .submit(key(), &carry(9, payload), &bad, 100)
+                .expect("refusal");
+            assert!(matches!(state, RoundState::AgreedRefusal { .. }));
+        }
+        let round = rounds.round_of(&key(), 5).expect("round");
+        assert_eq!(
+            round.refused_substances.len(),
+            MAX_REFUSED_SUBSTANCES_PER_ROUND
+        );
+        assert_eq!(round.entries.len(), 3, "the claim and the two refusals");
+        // The bytes refused last verify now: the second claim decides.
+        let last = round.entries.last().expect("entry").substance_digest;
+        let again = carry(
+            2,
+            u8::try_from(MAX_REFUSED_SUBSTANCES_PER_ROUND).unwrap() + 3,
+        );
+        assert_eq!(again.substance_digest(), last);
+        assert!(matches!(
+            rounds.submit(key(), &carry(3, 67), &bad, 101),
+            Err(RoundError::RoundClosed { .. })
+        ));
+        let state = rounds.submit(key(), &again, &good, 101).expect("claim");
+        assert!(matches!(state, RoundState::AgreedClaim { count: 2, .. }));
     }
 
     #[test]
