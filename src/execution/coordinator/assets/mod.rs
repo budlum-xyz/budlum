@@ -15,14 +15,17 @@
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::execution::coordinator::alias::{
-    bech32_contract_addr, derive_evm_alias, derive_wasm_alias, is_ed25519_on_curve, ALIAS_NAMESPACE,
+    alias_owner_probe_key, alias_storage_key, bech32_contract_addr, derive_alias_bytes,
+    derive_evm_alias, derive_wasm_alias, is_ed25519_on_curve, ALIAS_NAMESPACE,
 };
 use crate::execution::coordinator::state::{
     derive_uel_asset_id, NS_CAIRO_STATE, NS_EVM_ACCOUNT, NS_EVM_CODE, NS_MOVE_STATE, NS_NEAR_STATE,
     NS_PLUTUS_STATE, NS_POLKAVM_STATE, NS_RV32_STATE, NS_SUI_OBJECT, NS_SVM_ACCOUNT, NS_TVM_STATE,
     NS_UEL_ASSETS, NS_UTXO_STATE, NS_WASM_CODE, NS_WASM_CONTRACT,
 };
-use budlum_uel_abi::{pointer_target_enabled_by_default, EeId, HostRead, Namespace};
+use budlum_uel_abi::{
+    pointer_target_enabled_by_default, EeId, HostRead, Namespace, UniversalResult,
+};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use sha3::{Digest, Keccak256, Sha3_256};
@@ -32,7 +35,7 @@ use std::collections::BTreeMap;
 pub const BUDLUM_TESTNET_CHAIN_ID: u64 = 45_261;
 
 /// Bytecode magic identifying an immutable UEL pointer contract in EVM, WASM, SVM, or Move.
-pub const POINTER_BYTECODE_PREFIX: &[u8] = b"BDLM_UEL_PTR_BYTECODE_V1";
+pub(crate) const POINTER_BYTECODE_PREFIX: &[u8] = b"BDLM_UEL_PTR_BYTECODE_V1";
 
 /// Canonical stateless SPL Token pointer operations (`EeId::SVM = 0x03`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +104,10 @@ pub enum MovePointerOp {
 
 /// Resolves a 32-byte recipient/owner argument inside a cross-EE pointer call
 /// to the target `home_ee` identity bytes using `uel/alias` when available.
+///
+/// The argument is an account's address, or its alias in SVM or Move: that is
+/// the address an account goes by where these pointers live. An alias taken
+/// for an address named an account nobody has, and a transfer to it was lost.
 #[must_use]
 pub fn resolve_pointer_party_for_home(
     host: &dyn HostRead,
@@ -124,12 +131,64 @@ pub fn resolve_pointer_party_for_home(
         if let Ok(Some(alias)) = host.read(&ns, &key) {
             return alias;
         }
+        for ee in [EeId::SVM, EeId::MOVE] {
+            if ee == home_ee {
+                continue;
+            }
+            let probe = alias_owner_probe_key(ee, raw32);
+            let Ok(Some(owner)) = host.read(&ns, &probe) else {
+                continue;
+            };
+            let Ok(owner) = <[u8; 32]>::try_from(owner.as_slice()) else {
+                continue;
+            };
+            let owner = Address::from(owner);
+            if let Ok(Some(alias)) = host.read(&ns, &alias_storage_key(&owner, home_ee)) {
+                return alias;
+            }
+            if let Ok(alias) = derive_alias_bytes(&owner, home_ee) {
+                return alias;
+            }
+        }
     }
     match home_ee {
         EeId::EVM => derive_evm_alias(&Address::from(*raw32)).to_vec(),
         EeId::WASM => derive_wasm_alias(&Address::from(*raw32)).into_bytes(),
         _ => raw32.to_vec(),
     }
+}
+
+/// What an EVM token answered a pointer that asked it to move or approve.
+///
+/// ERC-20 lets a token refuse by returning `false` instead of reverting. Taken
+/// for success, that credited a transfer that never happened. No return data is
+/// still a yes: many tokens declare no return value, and an ERC-721 has none.
+#[must_use]
+pub(crate) fn evm_token_answer(
+    standard: AssetStandard,
+    mut answer: UniversalResult,
+) -> UniversalResult {
+    if standard == AssetStandard::Fungible && answer.success && !answer.output.is_empty() {
+        let mut yes = [0u8; 32];
+        yes[31] = 1;
+        answer.success = answer.output.get(..32) == Some(yes.as_slice());
+    }
+    answer
+}
+
+/// The first ABI word of an EVM token's answer, as an amount.
+///
+/// An amount above `u128::MAX` reads as `u128::MAX`. Cut to its low half it
+/// could read as anything, zero included.
+#[must_use]
+pub(crate) fn evm_word_amount(raw: &[u8]) -> u128 {
+    let Some((high, low)) = raw.get(..32).and_then(|word| word.split_at_checked(16)) else {
+        return 0;
+    };
+    if high.iter().any(|byte| *byte != 0) {
+        return u128::MAX;
+    }
+    <[u8; 16]>::try_from(low).map_or(0, u128::from_be_bytes)
 }
 
 /// Token standard classification in `uel/assets`.
@@ -180,7 +239,7 @@ pub fn encode_pointer_bytecode(desc: &PointerDescriptor) -> Result<Vec<u8>, Stri
     Ok(out)
 }
 
-/// Returns `true` when `code` starts with the reserved [`POINTER_BYTECODE_PREFIX`].
+/// Returns `true` when `code` starts with the reserved `POINTER_BYTECODE_PREFIX`.
 ///
 /// Convenience: checked by EE deploy validators and runtime dispatchers to block unprivileged
 /// contracts from spoofing immutable UEL asset pointers.
@@ -189,14 +248,14 @@ pub fn is_pointer_bytecode_prefixed(code: &[u8]) -> bool {
     code.starts_with(POINTER_BYTECODE_PREFIX)
 }
 
-/// Decodes a `PointerDescriptor` if `code` carries [`POINTER_BYTECODE_PREFIX`].
+/// Decodes a `PointerDescriptor` if `code` carries `POINTER_BYTECODE_PREFIX`.
 #[must_use]
 pub fn decode_pointer_bytecode(code: &[u8]) -> Option<PointerDescriptor> {
     let rest = code.strip_prefix(POINTER_BYTECODE_PREFIX)?;
     serde_json::from_slice(rest).ok()
 }
 
-/// Verifies that `code` either does not carry [`POINTER_BYTECODE_PREFIX`] (`Ok(None)`) or encodes
+/// Verifies that `code` either does not carry `POINTER_BYTECODE_PREFIX` (`Ok(None)`) or encodes
 /// a canonical `PointerDescriptor` bound to `(current_ee, target_addr)` (`Ok(Some(desc))`).
 ///
 /// WIRING: called by EVM, WASM, SVM, and Move runtime dispatchers before executing cross-EE
@@ -204,7 +263,7 @@ pub fn decode_pointer_bytecode(code: &[u8]) -> Option<PointerDescriptor> {
 ///
 /// # Errors
 ///
-/// Returns an error when `code` starts with [`POINTER_BYTECODE_PREFIX`] yet fails JSON decoding,
+/// Returns an error when `code` starts with `POINTER_BYTECODE_PREFIX` yet fails JSON decoding,
 /// sets `home_ee == current_ee`, carries a non-canonical `asset_id`, or is invoked at an address
 /// other than `derive_pointer_address(&desc.asset_id, current_ee)`.
 pub fn verify_canonical_pointer_bytecode(

@@ -1,0 +1,57 @@
+INFO: Analyzed target //quorum:quorum (0 packages loaded, 0 targets configured).
+[7 / 9] [Prepa] Checking the theorem of //quorum:quorum
+INFO: Found 1 target...
+Target //quorum:quorum up-to-date:
+  bazel-bin/external/rattle+/library/core/core.rtb
+  bazel-bin/external/rattle+/library/os/os.rtb
+  bazel-bin/external/rattle+/library/access/access.rtb
+  bazel-bin/external/rattle+/library/global/global.rtb
+  bazel-bin/external/rattle+/library/alloc/alloc.rtb
+  bazel-bin/external/rattle+/library/heap/heap.rtb
+  bazel-bin/external/rattle+/library/std/std.rtb
+  bazel-bin/quorum/quorum.rtb
+  bazel-bin/external/rattle+/library/core/core.rts
+  bazel-bin/external/rattle+/library/os/os.rts
+  bazel-bin/external/rattle+/library/access/access.rts
+  bazel-bin/external/rattle+/library/global/global.rts
+  bazel-bin/external/rattle+/library/alloc/alloc.rts
+  bazel-bin/external/rattle+/library/heap/heap.rts
+  bazel-bin/external/rattle+/library/std/std.rts
+  bazel-bin/quorum/quorum.rts
+  bazel-bin/external/rattle+/library/core/core.rtg
+  bazel-bin/external/rattle+/library/os/os.rtg
+  bazel-bin/external/rattle+/library/access/access.rtg
+  bazel-bin/external/rattle+/library/global/global.rtg
+  bazel-bin/external/rattle+/library/alloc/alloc.rtg
+  bazel-bin/external/rattle+/library/heap/heap.rtg
+  bazel-bin/external/rattle+/library/std/std.rtg
+  bazel-bin/quorum/quorum.rtg
+  bazel-bin/external/rattle+/library/core/core.rto
+  bazel-bin/external/rattle+/library/os/os.rto
+  bazel-bin/external/rattle+/library/access/access.rto
+  bazel-bin/external/rattle+/library/global/global.rto
+  bazel-bin/external/rattle+/library/alloc/alloc.rto
+  bazel-bin/external/rattle+/library/heap/heap.rto
+  bazel-bin/external/rattle+/library/std/std.rto
+  bazel-bin/quorum/quorum.rto
+  bazel-bin/quorum/quorum.rti
+  bazel-bin/quorum/quorum.rtc
+  bazel-bin/external/rattle+/library/core/core.tests.theorem
+  bazel-bin/external/rattle+/library/core/core.typing
+  bazel-bin/external/rattle+/library/os/os.tests.theorem
+  bazel-bin/external/rattle+/library/os/os.typing
+  bazel-bin/external/rattle+/library/access/access.tests.theorem
+  bazel-bin/external/rattle+/library/access/access.typing
+  bazel-bin/external/rattle+/library/global/global.tests.theorem
+  bazel-bin/external/rattle+/library/global/global.typing
+  bazel-bin/external/rattle+/library/alloc/alloc.tests.theorem
+  bazel-bin/external/rattle+/library/alloc/alloc.typing
+  bazel-bin/external/rattle+/library/heap/heap.tests.theorem
+  bazel-bin/external/rattle+/library/heap/heap.typing
+  bazel-bin/external/rattle+/library/std/std.tests.theorem
+  bazel-bin/external/rattle+/library/std/std.typing
+  bazel-bin/quorum/quorum.tests.theorem
+  bazel-bin/quorum/quorum.typing
+INFO: Elapsed time: 2.820s, Critical Path: 2.54s
+INFO: 8 processes: 1 action cache hit, 1 internal, 7 linux-sandbox.
+INFO: Build completed successfully, 8 total actions

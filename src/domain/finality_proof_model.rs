@@ -628,8 +628,8 @@ mod tests {
     use super::*;
     use crate::chain::finality::{FinalityCert, ValidatorEntry, ValidatorSetSnapshot};
     use crate::core::address::Address;
-    use crate::domain::finality_adapter::FinalityProof;
-    use crate::domain::types::Hash32;
+    use crate::domain::finality_adapter::{FinalityError, FinalityProof, FinalityStatus};
+    use crate::domain::types::{ConsensusKind, Hash32};
 
     const ZERO: Hash32 = [0u8; 32];
 
@@ -669,10 +669,9 @@ mod tests {
         | BINDS_EVENT_ROOT
         | BINDS_TIMESTAMP;
 
-    /// Every variant's shape must agree with the message its adapter verifies.
-    #[test]
-    fn every_variant_declares_the_fields_its_adapter_binds() {
-        let cases: Vec<(FinalityProof, u32)> = vec![
+    /// One proof of every variant with the fields it binds.
+    fn one_of_each() -> Vec<(FinalityProof, u32)> {
+        vec![
             (
                 FinalityProof::PoS {
                     cert: cert(9),
@@ -795,20 +794,174 @@ mod tests {
                 EVERY_FIELD,
             ),
             (
-                FinalityProof::AggregatedProg {
-                    program_hash: ZERO,
-                    prev_height: 0,
-                    prev_state_root: ZERO,
-                    claim_digest: ZERO,
+                FinalityProof::PoSPq {
+                    cert: cert(9),
+                    validator_snapshot: snapshot(),
+                    lanes: Vec::new(),
+                },
+                BINDS_HEIGHT | BINDS_BLOCK_HASH,
+            ),
+            (
+                FinalityProof::BftPq {
+                    round: 1,
+                    commit_hash: ZERO,
+                    cert: cert(9),
+                    validator_snapshot: snapshot(),
+                    lanes: Vec::new(),
+                },
+                BINDS_HEIGHT | BINDS_BLOCK_HASH,
+            ),
+            (
+                FinalityProof::PoAPq {
+                    authorities: Vec::new(),
+                    signatures: Vec::new(),
                 },
                 EVERY_FIELD,
             ),
             (FinalityProof::Raw(Vec::new()), 0),
-        ];
+        ]
+    }
+
+    /// The name of a variant. No arm stands for the rest: a new variant does
+    /// not compile until it has a row here and in the matrix below.
+    const fn variant(proof: &FinalityProof) -> &'static str {
+        match proof {
+            FinalityProof::PoS { .. } => "PoS",
+            FinalityProof::PoA { .. } => "PoA",
+            FinalityProof::Bft { .. } => "Bft",
+            FinalityProof::Zk { .. } => "Zk",
+            FinalityProof::Raw(_) => "Raw",
+            FinalityProof::PoWHeaderChain { .. } => "PoWHeaderChain",
+            FinalityProof::PoSPq { .. } => "PoSPq",
+            FinalityProof::PoAPq { .. } => "PoAPq",
+            FinalityProof::BftPq { .. } => "BftPq",
+            FinalityProof::BitcoinSpv { .. } => "BitcoinSpv",
+            FinalityProof::Dag { .. } => "Dag",
+            FinalityProof::Poh { .. } => "Poh",
+            FinalityProof::Pospace { .. } => "Pospace",
+            FinalityProof::DagPq { .. } => "DagPq",
+            FinalityProof::PohPq { .. } => "PohPq",
+            FinalityProof::PospacePq { .. } => "PospacePq",
+            FinalityProof::AggregatedProg { .. } => "AggregatedProg",
+        }
+    }
+
+    /// Every variant's shape must agree with the message its adapter verifies.
+    #[test]
+    fn every_variant_declares_the_fields_its_adapter_binds() {
+        let cases = one_of_each();
+        let names: std::collections::BTreeSet<_> =
+            cases.iter().map(|(proof, _)| variant(proof)).collect();
+        assert_eq!((names.len(), cases.len()), (17, 17), "one of each");
         for (proof, expected) in cases {
             assert_eq!(proof.shape().binds, expected, "{proof:?}");
         }
         assert_external_verifier_families_and_attestation_shapes();
+    }
+
+    /// Kind by proof: a domain takes the proofs of its own family and no
+    /// other. The proofs here are empty, so none finalizes; what is asked is
+    /// why. A foreign one is turned away for what it is, before anything in
+    /// it is read, and an own one is not.
+    #[test]
+    fn a_domain_of_each_kind_turns_every_foreign_proof_away_for_its_family() {
+        let rows: [(ConsensusKind, bool, &[&str]); 11] = [
+            (ConsensusKind::PoW, false, &["PoWHeaderChain"]),
+            (ConsensusKind::PoW, true, &["BitcoinSpv"]),
+            (ConsensusKind::PoS, false, &["PoS", "PoSPq"]),
+            (ConsensusKind::PoA, false, &["PoA", "PoAPq"]),
+            (ConsensusKind::Bft, false, &["Bft", "BftPq"]),
+            (ConsensusKind::Zk, false, &["Zk"]),
+            (ConsensusKind::Dag, false, &["Bft", "BftPq", "Dag", "DagPq"]),
+            (
+                ConsensusKind::Poh,
+                false,
+                &["PoS", "PoSPq", "Bft", "BftPq", "Poh", "PohPq"],
+            ),
+            (
+                ConsensusKind::Pospace,
+                false,
+                &["PoA", "PoAPq", "Bft", "BftPq", "Pospace", "PospacePq"],
+            ),
+            (
+                ConsensusKind::AiInference,
+                false,
+                &["PoA", "PoAPq", "PoS", "Bft"],
+            ),
+            (ConsensusKind::Custom("external".into()), false, &["Raw"]),
+        ];
+        let registry = crate::core::account::AccountState::new().scheme_registry;
+        for (kind, spv, own) in rows {
+            let Some(adapter) = crate::security::fuzz_entry::in_tree_adapter(&kind, spv) else {
+                assert_eq!(own, ["Raw"], "{kind:?}");
+                continue;
+            };
+            let domain = crate::domain::default_domain(40, kind, 4_000, adapter.adapter_name(), 1);
+            let commitment = commitment_of(&domain);
+            for (proof, _) in one_of_each() {
+                let name = variant(&proof);
+                let verdict = if domain.kind == ConsensusKind::Zk {
+                    crate::domain::finality_adapter::ZkFinalityAdapter.verify_finality_with_claim(
+                        &domain,
+                        &commitment,
+                        &proof,
+                        Some(commitment.state_root),
+                    )
+                } else {
+                    adapter.verify_finality_in(&registry, &domain, &commitment, &proof)
+                };
+                let reason = match verdict {
+                    Ok(FinalityStatus::Rejected(reason)) | Err(FinalityError(reason)) => reason,
+                    other => panic!(
+                        "{} took an empty {name}: {other:?}",
+                        domain.finality_adapter
+                    ),
+                };
+                let foreign = ["Expected ", "Unsupported ", "raw bytes are refused"]
+                    .iter()
+                    .any(|words| reason.contains(words));
+                assert_eq!(
+                    foreign,
+                    !own.contains(&name),
+                    "{} and {name}: {reason}",
+                    domain.finality_adapter
+                );
+            }
+        }
+    }
+
+    /// A commitment whose block hash answers the slot or plot equation of its
+    /// kind, so the adapter gets as far as the proof.
+    fn commitment_of(domain: &crate::domain::ConsensusDomain) -> crate::domain::DomainCommitment {
+        crate::domain::DomainCommitment {
+            domain_id: domain.id,
+            domain_height: 9,
+            domain_block_hash: match domain.kind {
+                ConsensusKind::Poh => crate::consensus::poh::commitment_digest(
+                    &[7u8; 32],
+                    9,
+                    crate::consensus::poh::HASHES_PER_SLOT,
+                ),
+                ConsensusKind::Pospace => {
+                    crate::consensus::pospace::commitment_plot_response(&[7u8; 32], 9, &[2u8; 32])
+                }
+                _ => [1u8; 32],
+            },
+            parent_domain_block_hash: [7u8; 32],
+            state_root: [2u8; 32],
+            tx_root: [3u8; 32],
+            event_root: [4u8; 32],
+            finality_proof_hash: [5u8; 32],
+            consensus_kind: domain.kind.clone(),
+            validator_set_hash: domain.validator_set_hash,
+            timestamp_ms: 123,
+            sequence: 0,
+            producer: None,
+            state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
+        }
     }
 
     fn assert_external_verifier_families_and_attestation_shapes() {

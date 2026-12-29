@@ -2,14 +2,11 @@
 
 This directory is the working record of the post-quantum security program.
 Every file here is English. Nothing in this directory is a claim by itself:
-a claim becomes citable only through `CLAIMS.md` (once it exists), and only up
-to the rung its evidence reaches.
+a claim becomes citable only through `CLAIMS.md`, and only up to the rung its
+evidence reaches.
 
 | File | Content |
 |---|---|
-| `DECISIONS.md` | The fixed decisions to. They are not reopened. |
-| `INVENTORY.md` | The live code inventory, one row per surface, each with `file:line@SHA` evidence. A refuted row stays and keeps its evidence. |
-| `STATUS.md` | One line per task, with a status value and the commit and CI evidence for DONE. |
 | `classical_allowlist.toml` | The allow list read by the `classical-crypto-is-paired` gate. |
 | `MEASUREMENTS.md` | Output of the measurement tools. |
 | `CLAIMS.md` | The claims register. |

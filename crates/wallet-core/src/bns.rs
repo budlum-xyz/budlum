@@ -23,26 +23,29 @@ pub enum RecipientTarget {
 }
 
 /// Whether `label` is a valid top-level `.bud` label (`3..=32` lowercase ASCII
-/// `[a-z0-9-]`, no leading or trailing `-`).
+/// `[a-z0-9-]`, no leading or trailing `-`, and no `--` in the third and
+/// fourth place: the registry sells no punycode label).
 #[must_use]
 pub fn is_valid_bud_label(label: &str) -> bool {
     let len = label.len();
     (3..=32).contains(&len)
         && !label.starts_with('-')
         && !label.ends_with('-')
+        && label.as_bytes().get(2..4) != Some(b"--")
         && label
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// Whether `label` is a valid subdomain label (`1..=32` lowercase ASCII `[a-z0-9-]`,
-/// no leading or trailing `-`).
+/// no leading or trailing `-`, no punycode tag).
 #[must_use]
 pub fn is_valid_sub_label(label: &str) -> bool {
     let len = label.len();
     (1..=32).contains(&len)
         && !label.starts_with('-')
         && !label.ends_with('-')
+        && label.as_bytes().get(2..4) != Some(b"--")
         && label
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -131,46 +134,39 @@ pub struct ConfusableWarning {
 /// Fold a lowercase ASCII `.bud` label into its visual lookalike skeleton so
 /// homoglyph-style ASCII substitutions (`paypa1` vs `paypal`, `rnarket` vs
 /// `market`, `g00gle` vs `google`, `pay-pal` vs `paypal`) map to one form.
+///
+/// Single characters fold before the pairs do: `c1oud` reads as `cloud`, so
+/// both have to reach the pair `cl`. An `i` makes no pair: `ciao` is a word,
+/// not a drawing of `dao`.
 #[must_use]
 pub fn bns_visual_skeleton(label: &str) -> String {
-    let bytes = label.as_bytes();
-    let mut out = String::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() {
-            match (bytes[i], bytes[i + 1]) {
-                (b'r', b'n') => {
-                    out.push('m');
-                    i += 2;
-                    continue;
-                }
-                (b'v', b'v') => {
-                    out.push('w');
-                    i += 2;
-                    continue;
-                }
-                (b'c', b'l') => {
-                    out.push('d');
-                    i += 2;
-                    continue;
-                }
-                _ => {}
-            }
+    let mut out = String::with_capacity(label.len());
+    for c in label.chars() {
+        let folded = match c {
+            '-' => continue,
+            '0' => 'o',
+            '1' | 'i' => 'l',
+            '3' => 'e',
+            '5' => 's',
+            '8' => 'b',
+            other => other,
+        };
+        let pair = match (out.chars().next_back(), folded) {
+            (Some('r'), 'n') => Some('m'),
+            (Some('v'), 'v') => Some('w'),
+            (Some('c'), 'l') if c != 'i' => Some('d'),
+            _ => None,
+        };
+        if pair.is_some() {
+            out.pop();
         }
-        match bytes[i] {
-            b'-' => {}
-            b'0' => out.push('o'),
-            b'1' | b'i' => out.push('l'),
-            b'3' => out.push('e'),
-            b'5' => out.push('s'),
-            b'8' => out.push('b'),
-            b => out.push(char::from(b)),
-        }
-        i += 1;
+        out.push(pair.unwrap_or(folded));
     }
     out
 }
 
+/// Whether `a` and `b` are one insertion, deletion, substitution or swap of
+/// neighbouring characters apart.
 fn edit_distance_is_one(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
@@ -179,16 +175,13 @@ fn edit_distance_is_one(a: &str, b: &str) -> bool {
         return false;
     }
     if ab.len() == bb.len() {
-        let mut diffs = 0usize;
-        for (x, y) in ab.iter().zip(bb.iter()) {
-            if x != y {
-                diffs += 1;
-                if diffs > 1 {
-                    return false;
-                }
-            }
-        }
-        return diffs == 1;
+        let start = ab.iter().zip(bb).take_while(|(x, y)| x == y).count();
+        let (ra, rb) = (&ab[start..], &bb[start..]);
+        return match (ra, rb) {
+            ([_, ta @ ..], [_, tb @ ..]) if ta == tb => true,
+            ([a0, a1, ta @ ..], [b0, b1, tb @ ..]) => a0 == b1 && a1 == b0 && ta == tb,
+            _ => false,
+        };
     }
     let (short, long) = if ab.len() < bb.len() {
         (ab, bb)
@@ -212,6 +205,11 @@ fn edit_distance_is_one(a: &str, b: &str) -> bool {
     true
 }
 
+/// The label a name is registered under: `shop` of `pay.shop`.
+fn apex_label(stem: &str) -> &str {
+    stem.rsplit_once('.').map_or(stem, |(_, apex)| apex)
+}
+
 /// Inspect `candidate` against `known_names` and warn if `candidate` is a
 /// distinct valid `.bud` name that visually mimics one of `known_names`.
 ///
@@ -233,43 +231,31 @@ pub fn detect_confusable_bud_name(
         }
     }
     let cand_stem = candidate.strip_suffix(".bud")?;
-    let cand_skel = bns_visual_skeleton(cand_stem);
-
-    for &known in known_names {
-        if !is_valid_resolvable_bud_name(known) {
-            continue;
-        }
-        let Some(known_stem) = known.strip_suffix(".bud") else {
-            continue;
-        };
-        if cand_skel == bns_visual_skeleton(known_stem) {
-            return Some(ConfusableWarning {
-                candidate: candidate.to_string(),
-                similar_to: known.to_string(),
-                reason: ConfusableReason::VisualSkeletonMatch,
-            });
-        }
-    }
-
-    if cand_stem.len() >= 4 {
-        for &known in known_names {
-            if !is_valid_resolvable_bud_name(known) {
-                continue;
-            }
-            let Some(known_stem) = known.strip_suffix(".bud") else {
-                continue;
-            };
-            if known_stem.len() >= 4 && edit_distance_is_one(cand_stem, known_stem) {
-                return Some(ConfusableWarning {
-                    candidate: candidate.to_string(),
-                    similar_to: known.to_string(),
-                    reason: ConfusableReason::NearEditDistance,
-                });
-            }
-        }
-    }
-
-    None
+    let known: Vec<(&str, &str)> = known_names
+        .iter()
+        .filter(|name| is_valid_resolvable_bud_name(name))
+        .filter_map(|name| Some((*name, name.strip_suffix(".bud")?)))
+        .collect();
+    let cand_apex = apex_label(cand_stem);
+    // A subdomain belongs to whoever holds the name under it, so that name is
+    // compared too, unless the user knows it already.
+    let apex_is_known = known.iter().any(|(_, stem)| apex_label(stem) == cand_apex);
+    let mimics = |alike: &dyn Fn(&str, &str) -> bool| {
+        known.iter().find_map(|(name, stem)| {
+            (alike(cand_stem, stem) || (!apex_is_known && alike(cand_apex, apex_label(stem))))
+                .then(|| (*name).to_string())
+        })
+    };
+    let same_skeleton = |a: &str, b: &str| bns_visual_skeleton(a) == bns_visual_skeleton(b);
+    let one_edit = |a: &str, b: &str| a.len() >= 4 && b.len() >= 4 && edit_distance_is_one(a, b);
+    let (similar_to, reason) = mimics(&same_skeleton)
+        .map(|name| (name, ConfusableReason::VisualSkeletonMatch))
+        .or_else(|| mimics(&one_edit).map(|name| (name, ConfusableReason::NearEditDistance)))?;
+    Some(ConfusableWarning {
+        candidate: candidate.to_string(),
+        similar_to,
+        reason,
+    })
 }
 
 /// Compact per-name Merkle proof for wallet-side `.bud` recipient verification.
@@ -554,7 +540,7 @@ pub trait HeaderSource {
 /// proof one checkpoint behind is a race, not a replay. A proof further back
 /// is refused, because a name that changed hands since then would still resolve
 /// to the previous owner.
-const MAX_PROOF_LAG_BLOCKS: u64 = 5;
+pub(crate) const MAX_PROOF_LAG_BLOCKS: u64 = 5;
 
 /// The proof is anchored at a header older than the wallet's own tip allows.
 ///
@@ -1088,7 +1074,7 @@ mod tests {
 
     #[test]
     fn a_lookalike_bud_name_is_flagged_and_an_exact_contact_is_not() {
-        let contacts = ["paypal.bud", "market.bud", "google.bud"];
+        let contacts = ["paypal.bud", "market.bud", "google.bud", "cloudapp.bud"];
         for (candidate, similar_to, reason) in [
             (
                 "paypa1.bud",
@@ -1115,6 +1101,28 @@ mod tests {
                 "market.bud",
                 ConfusableReason::NearEditDistance,
             ),
+            // The pair is only there once the digit is read as a letter.
+            (
+                "c1oud-app.bud",
+                "cloudapp.bud",
+                ConfusableReason::VisualSkeletonMatch,
+            ),
+            (
+                "paypla.bud",
+                "paypal.bud",
+                ConfusableReason::NearEditDistance,
+            ),
+            // The holder of the name under a subdomain is the one paid.
+            (
+                "login.paypa1.bud",
+                "paypal.bud",
+                ConfusableReason::VisualSkeletonMatch,
+            ),
+            (
+                "login.paypall.bud",
+                "paypal.bud",
+                ConfusableReason::NearEditDistance,
+            ),
         ] {
             let warning = detect_confusable_bud_name(candidate, &contacts)
                 .unwrap_or_else(|| panic!("{candidate} was not flagged"));
@@ -1123,6 +1131,15 @@ mod tests {
         }
         assert_eq!(detect_confusable_bud_name("paypal.bud", &contacts), None);
         assert_eq!(detect_confusable_bud_name("weather.bud", &contacts), None);
+        assert_eq!(detect_confusable_bud_name("ciao.bud", &["dao.bud"]), None);
+        // The registry sells no punycode label, so none is a recipient.
+        for name in ["xn--yaz-5cd.bud", "xn--a.shop.bud", "ab--c.bud"] {
+            assert!(parse_recipient_input(name).is_err(), "{name}");
+        }
+        assert_eq!(
+            detect_confusable_bud_name("login.paypal.bud", &contacts),
+            None
+        );
         assert_eq!(detect_confusable_bud_name("not a name", &contacts), None);
     }
 

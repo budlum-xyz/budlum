@@ -266,7 +266,7 @@ fn a_worker_may_name_a_caller_in_its_own_environment() {
     let out = run_lie(
         EeId::SVM,
         Act::CallAs {
-            from: own.clone(),
+            from: own,
             target: identity(EeId::MOVE, 0xB2),
         },
         EeId::MOVE,

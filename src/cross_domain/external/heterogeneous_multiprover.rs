@@ -13,8 +13,7 @@
 //! inherit a multi-day withdrawal delay and L1 censorship surface. Combining
 //! three pairwise-independent verification families -
 //!   1. `HashStark`: canonical `BudZKVM` Plonky3 Goldilocks/FRI execution proof,
-//!   2. `FaultWindow`: bonded proposer state transition past its dispute window
-//!      with zero unresolved bisection challenges,
+//!   2. `FaultWindow`: bonded proposer state transition past its dispute window,
 //!   3. `PqAttestedCommittee`: strict `> 2/3` stake-weighted independent
 //!      re-execution committee bound to a pinned enclave/client measurement with
 //!      Ed25519 + disabled signature profile (`CROSS_DOMAIN_V1`) dual signatures.
@@ -38,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::crypto::facts::{CryptoObserver, ObservedScheme};
+use crate::crypto::facts::{AssumptionClass, CryptoObserver, ObservedScheme};
 use crate::crypto::primitives::verify_signature;
 use crate::crypto::scheme::SchemeId;
 
@@ -59,25 +58,27 @@ pub const ADAPTER_VERSION: u32 = 1;
 pub const EVIDENCE_VERSION: u32 = 1;
 
 /// Eight-byte wire magic for serialized `MultiProverEvidence`.
-pub const MULTIPROVER_MAGIC: &[u8; 8] = b"BDLMMP01";
+const MULTIPROVER_MAGIC: &[u8; 8] = b"BDLMMP01";
 
 /// Domain tag for canonical batch state-transition commitments.
-pub const DOMAIN_MULTIPROVER_BATCH: &[u8] = b"BDLM_MULTIPROVER_BATCH_V1";
+const DOMAIN_MULTIPROVER_BATCH: &[u8] = b"BDLM_MULTIPROVER_BATCH_V1";
 
 /// Domain tag for bonded fault-proposer transition claims.
-pub const DOMAIN_MULTIPROVER_FAULT: &[u8] = b"BDLM_MULTIPROVER_FAULT_V1";
+const DOMAIN_MULTIPROVER_FAULT: &[u8] = b"BDLM_MULTIPROVER_FAULT_V1";
 
 /// Domain tag for attested re-execution committee votes.
-pub const DOMAIN_MULTIPROVER_COMMITTEE: &[u8] = b"BDLM_MULTIPROVER_COMMITTEE_V1";
+const DOMAIN_MULTIPROVER_COMMITTEE: &[u8] = b"BDLM_MULTIPROVER_COMMITTEE_V1";
 
 /// Hard ceiling on serialized `MultiProverEvidence` bytes (2 MiB, covers STARK).
-pub const MAX_MULTIPROVER_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
+const MAX_MULTIPROVER_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum independent committee members allowed in a pinned quorum.
-pub const MAX_MULTIPROVER_COMMITTEE: usize = 128;
+const MAX_MULTIPROVER_COMMITTEE: usize = 128;
 
 /// Required minimum distinct agreeing proof families (`2` of `3`).
-pub const REQUIRED_PROVER_FAMILIES: usize = 2;
+const REQUIRED_PROVER_FAMILIES: usize = 2;
+/// The families a batch can be proved by: STARK, fault proof, committee.
+const PROVER_FAMILIES: u128 = 3;
 
 fn update_lp(h: &mut Sha256, bytes: &[u8]) {
     let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -155,11 +156,17 @@ pub struct StarkProverLeg {
     pub inputs: ExecutionPublicInputs,
     /// Plonky3 FRI proof envelope.
     pub envelope: ProofEnvelope,
-    /// Claimed withdrawal root paired with `inputs.final_state_root`.
+    /// Withdrawal root the proof was made for: part of the digest in
+    /// `inputs.sender_words`.
     pub withdrawal_root: [u8; 32],
 }
 
 /// Leg 2: Bonded fault-proof transition claim past its L1 dispute window.
+///
+/// The leg shows that the window has run out, not that nobody disputed the
+/// claim inside it: no signature here speaks about open fault games, and a
+/// count the submitter wrote down would be worth nothing. An unresolved
+/// dispute is what the second family is for; this leg never settles alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FaultWindowLeg {
     /// Claimed post-state root proposed on L1.
@@ -170,8 +177,6 @@ pub struct FaultWindowLeg {
     pub proposed_at_secs: u64,
     /// Escrowed slashable proposer bond in atoms.
     pub proposer_bond_atoms: u128,
-    /// Count of open, unresolved bisection fault games (must be `0`).
-    pub open_challenges: u32,
     /// Bonded proposer Ed25519 public key (must be pinned).
     pub proposer_ed25519_pk: [u8; 32],
     /// Ed25519 signature over `fault_claim_sign_bytes`.
@@ -241,6 +246,11 @@ pub struct PinnedFaultProposer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedMultiProverConfig {
     /// Pinned canonical `BudZKVM` guest program hash for `HashStark`.
+    ///
+    /// The statement carries `RollupBatchClaim::transition_digest` in its
+    /// caller words. The proof fixes those words but does not judge them: the
+    /// pinned guest has to read them and check the digest against what it
+    /// executed. A guest that ignores them certifies the state roots only.
     pub stark_program_hash: [u8; 32],
     /// Pinned target chain ID bound into `ExecutionPublicInputs::chain_id`.
     pub chain_id: u64,
@@ -334,10 +344,8 @@ pub struct MultiProverDisagreement {
 }
 
 /// Domain-separated signing preimage for `FaultWindowLeg`.
-///
-/// Convenience: exposed for fault-proposer signing tools and tests.
 #[must_use]
-pub fn fault_claim_sign_bytes(
+pub(crate) fn fault_claim_sign_bytes(
     network: &str,
     claim: &RollupBatchClaim,
     post_state_root: &[u8; 32],
@@ -350,6 +358,7 @@ pub fn fault_claim_sign_bytes(
         network.as_bytes(),
         &claim.batch_index.to_le_bytes(),
         &claim.l1_batch_hash,
+        &claim.batch_timestamp_secs.to_le_bytes(),
         &claim.pre_state_root,
         post_state_root,
         withdrawal_root,
@@ -359,10 +368,8 @@ pub fn fault_claim_sign_bytes(
 }
 
 /// Domain-separated signing preimage for `AttestedCommitteeLeg` votes.
-///
-/// Convenience: exposed for independent re-execution committee signers.
 #[must_use]
-pub fn committee_vote_sign_bytes(
+pub(crate) fn committee_vote_sign_bytes(
     network: &str,
     claim: &RollupBatchClaim,
     post_state_root: &[u8; 32],
@@ -374,6 +381,7 @@ pub fn committee_vote_sign_bytes(
         network.as_bytes(),
         &claim.batch_index.to_le_bytes(),
         &claim.l1_batch_hash,
+        &claim.batch_timestamp_secs.to_le_bytes(),
         &claim.pre_state_root,
         post_state_root,
         withdrawal_root,
@@ -470,6 +478,7 @@ fn verify_pinned_config(cfg: &PinnedMultiProverConfig) -> Result<(), AdapterErro
 }
 
 fn verify_stark_leg(
+    network: &str,
     pinned: &PinnedMultiProverConfig,
     claim: &RollupBatchClaim,
     leg: &StarkProverLeg,
@@ -494,6 +503,14 @@ fn verify_stark_leg(
             rule: "MultiProver STARK program_hash mismatches pinned guest program".into(),
         });
     }
+    // The batch is carried in the caller words, and those are the prover's to
+    // choose: only a guest that reads them can have checked the batch.
+    if !super::stark_admission::program_reads_every_caller_word(&leg.program) {
+        return Err(AdapterError::ConsensusRule {
+            rule: "MultiProver pinned guest never reads the caller words that carry the batch"
+                .into(),
+        });
+    }
     if leg.inputs.chain_id != pinned.chain_id {
         return Err(AdapterError::ConsensusRule {
             rule: "MultiProver STARK chain_id mismatches pinned chain_id".into(),
@@ -512,6 +529,20 @@ fn verify_stark_leg(
     if leg.inputs.final_state_root == [0u8; 32] {
         return Err(AdapterError::ConsensusRule {
             rule: "MultiProver STARK final_state_root is zero".into(),
+        });
+    }
+    // The withdrawal root, the L1 batch hash and the batch time are no outputs
+    // of the execution. The statement carries them in its caller words, or the
+    // leg would lend its weight to any value written next to the proof.
+    let certified = RollupBatchClaim {
+        post_state_root: leg.inputs.final_state_root,
+        withdrawal_root: leg.withdrawal_root,
+        ..claim.clone()
+    };
+    let words = super::batch_binding_sender_words(&certified.transition_digest(network));
+    if leg.inputs.sender_words != words {
+        return Err(AdapterError::ConsensusRule {
+            rule: "MultiProver STARK statement does not bind the batch it is shown for".into(),
         });
     }
     if pinned.require_canonical_stark_set {
@@ -554,14 +585,6 @@ fn verify_fault_leg(
     if leg.post_state_root == [0u8; 32] {
         return Err(AdapterError::ConsensusRule {
             rule: "MultiProver FaultWindow post_state_root is zero".into(),
-        });
-    }
-    if leg.open_challenges > 0 {
-        return Err(AdapterError::ConsensusRule {
-            rule: format!(
-                "MultiProver FaultWindow has {} unresolved challenge(s)",
-                leg.open_challenges
-            ),
         });
     }
     if leg.proposer_bond_atoms < pinned.min_fault_bond_atoms {
@@ -712,7 +735,7 @@ fn verify_committee_leg(
             })?;
     }
 
-    if signed_weight.saturating_mul(3) <= total_weight.saturating_mul(2) {
+    if !crate::consensus::quorum_math::has_strict_two_thirds(signed_weight, total_weight) {
         return Err(AdapterError::ConsensusRule {
             rule: "MultiProver committee signed weight does not exceed strict 2/3".into(),
         });
@@ -739,7 +762,7 @@ fn verify_present_legs(
     bundle.claim.validate_non_zero()?;
     let mut legs = Vec::with_capacity(3);
     if let Some(ref stark) = bundle.stark_leg {
-        legs.push(verify_stark_leg(pinned, &bundle.claim, stark)?);
+        legs.push(verify_stark_leg(network, pinned, &bundle.claim, stark)?);
     }
     if let Some(ref fault) = bundle.fault_leg {
         legs.push(verify_fault_leg(
@@ -888,9 +911,15 @@ impl HeterogeneousMultiProverAdapter {
                 return Err(AdapterError::DeclarationMismatch { field: "root" });
             }
         }
-        if policy.max_age > 0 && policy.now > bundle.claim.batch_timestamp_secs {
-            let age = policy.now - bundle.claim.batch_timestamp_secs;
-            if age > policy.max_age {
+        if policy.min_depth > 0 {
+            return Err(AdapterError::Unavailable {
+                reason: "a proven multi-prover batch has zero confirmation depth".into(),
+            });
+        }
+        if policy.max_age > 0 {
+            let age = policy.now.abs_diff(bundle.claim.batch_timestamp_secs);
+            // A batch from the future is no fresher than an old one.
+            if age > policy.max_age || bundle.claim.batch_timestamp_secs > policy.now {
                 return Err(AdapterError::Stale {
                     age,
                     max_age: policy.max_age,
@@ -899,10 +928,20 @@ impl HeterogeneousMultiProverAdapter {
         }
 
         let legs = verify_present_legs(&self.network, pinned, &bundle, policy.now)?;
-        if legs.len() < REQUIRED_PROVER_FAMILIES {
+        // The STARK leg reads the batch parent through the proof's
+        // initial-image public input. While that input is not a
+        // collision-resistant commitment the leg is not an independent family:
+        // it is still verified and must still agree with the claim, but it is
+        // not counted toward the quorum. The other two families settle alone.
+        let stark_counts = super::stark_admission::stark_continuity_admission_open();
+        let counted = legs
+            .iter()
+            .filter(|l| stark_counts || l.family != ProverFamily::HashStark)
+            .count();
+        if counted < REQUIRED_PROVER_FAMILIES {
             return Err(AdapterError::ConsensusRule {
                 rule: format!(
-                    "MultiProver requires >= {REQUIRED_PROVER_FAMILIES} independent verified legs; got {}",
+                    "MultiProver requires >= {REQUIRED_PROVER_FAMILIES} independent verified legs; got {counted} counted of {} present",
                     legs.len()
                 ),
             });
@@ -931,7 +970,7 @@ impl HeterogeneousMultiProverAdapter {
         }
 
         let transition_digest = bundle.claim.transition_digest(&self.network);
-        let has_stark = legs.iter().any(|l| l.family == ProverFamily::HashStark);
+        let has_stark = stark_counts && legs.iter().any(|l| l.family == ProverFamily::HashStark);
         let security = if has_stark {
             SecurityBacking::Zk {
                 system: ProofSystem::BudlumZkVm,
@@ -944,19 +983,12 @@ impl HeterogeneousMultiProverAdapter {
             } else {
                 ObservedScheme::Scheme(SchemeId::ED25519)
             };
-            let total_weight = pinned
-                .committee
-                .iter()
-                .fold(0u128, |acc, m| acc.saturating_add(u128::from(m.weight)));
-            let req = total_weight
-                .saturating_mul(2)
-                .saturating_div(3)
-                .saturating_add(1);
+            // The quorum is counted in families, whatever stands behind each.
             SecurityBacking::SignatureSet {
                 scheme,
-                signers: u64::try_from(legs.len()).unwrap_or(2),
-                required: u64::try_from(req).unwrap_or(u64::MAX),
-                total_weight,
+                signers: legs.len() as u64,
+                required: REQUIRED_PROVER_FAMILIES as u64,
+                total_weight: PROVER_FAMILIES,
                 // External rollup fault bonds and re-execution committees have no
                 // local Budlum confiscation arm in BridgeEconomicGuard yet.
                 slashable: false,
@@ -1009,7 +1041,7 @@ impl ExternalFinalityAdapter for HeterogeneousMultiProverAdapter {
     ) -> Result<FinalityAttestation, AdapterError> {
         let (att, legs) = self.verify_inner(evidence, policy)?;
         if legs.iter().any(|l| l.used_stark) {
-            observer.observe(ObservedScheme::Scheme(SchemeId::BUDZERO_STARK_V2));
+            observer.observe(ObservedScheme::Proof(AssumptionClass::Hash));
         }
         if legs.iter().any(|l| l.used_ed25519) {
             observer.observe(ObservedScheme::Scheme(SchemeId::ED25519));
@@ -1086,7 +1118,7 @@ impl ExternalFinalityAdapter for HeterogeneousMultiProverAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::cross_domain::external::selftest::admit;
     use crate::crypto::facts::CryptoFacts;
@@ -1108,7 +1140,7 @@ mod tests {
         measurement: [u8; 32],
     }
 
-    fn build_real_stark_leg() -> (StarkProverLeg, [u8; 32], [u8; 32], [u8; 32]) {
+    fn build_real_stark_leg() -> (StarkProverLeg, [u8; 32], RollupBatchClaim) {
         use bud_isa::{Instruction, Opcode};
         let enc = |opcode: Opcode, rd: u8, rs1: u8, rs2: u8, imm: i32| {
             Instruction {
@@ -1123,13 +1155,14 @@ mod tests {
         // Canonical state-writing rollup batch transition guest:
         // reads pre-state register r3, folds batch delta 42 into r2, commits
         // SWrite into the AIR-constrained storage fold, and halts cleanly.
-        let program = vec![
+        let mut program = super::super::stark_admission::caller_word_reads_for_test();
+        program.extend([
             enc(Opcode::Load, 1, 0, 0, 7),
             enc(Opcode::Load, 2, 0, 0, 42),
             enc(Opcode::Add, 2, 2, 3, 0),
             enc(Opcode::SWrite, 0, 2, 1, -1),
             enc(Opcode::Halt, 0, 0, 0, 0),
-        ];
+        ]);
         let program_hash = bud_proof::canonical_set::program_hash_of(&program);
         let mut vm = bud_vm::Vm::new(10_000);
         vm.registers[3] = 0x5EED_0042;
@@ -1137,12 +1170,8 @@ mod tests {
         let receipt = vm.run_receipt(&program);
         assert!(receipt.success, "rollup batch guest must halt cleanly");
         let pre_root = bud_proof::initial_state_root_of(
-            bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(
-                &vm.trace,
-            )),
-            bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-                &vm.trace,
-            )),
+            &bud_proof::initial_memory_reads(&vm.trace),
+            &bud_proof::initial_register_reads(&vm.trace),
         );
         assert_ne!(
             pre_root, [0u8; 32],
@@ -1152,6 +1181,24 @@ mod tests {
         let post_root = receipt.state_writes_digest;
         assert_ne!(post_root, [0u8; 32], "SWrite must commit a non-zero root");
         let withdrawal_root = [0xE5; 32];
+        let claim = RollupBatchClaim {
+            batch_index: BATCH_INDEX,
+            l1_batch_hash: [0xC3; 32],
+            pre_state_root: pre_root,
+            post_state_root: post_root,
+            withdrawal_root,
+            batch_timestamp_secs: BATCH_TS,
+        };
+        // The run that is proven carries the batch in its caller words.
+        let mut vm = bud_vm::Vm::new(10_000);
+        vm.registers[3] = 0x5EED_0042;
+        vm.context.block_height = BATCH_INDEX;
+        vm.context
+            .set_sender_words(super::super::batch_binding_sender_words(
+                &claim.transition_digest(NET),
+            ));
+        let receipt = vm.run_receipt(&program);
+        assert_eq!(receipt.state_writes_digest, post_root);
         let inputs = ExecutionPublicInputs {
             chain_id: CHAIN_ID,
             program_hash,
@@ -1160,11 +1207,13 @@ mod tests {
             sender: vm.context.sender,
             nonce: vm.context.nonce,
             block_height: BATCH_INDEX,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: bud_proof::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: post_root,
         };
         let envelope =
@@ -1179,7 +1228,7 @@ mod tests {
             envelope,
             withdrawal_root,
         };
-        (leg, program_hash, pre_root, post_root)
+        (leg, program_hash, claim)
     }
 
     fn sign_fault_leg(
@@ -1202,7 +1251,6 @@ mod tests {
             withdrawal_root,
             proposed_at_secs,
             proposer_bond_atoms: bond,
-            open_challenges: 0,
             proposer_ed25519_pk: fx.fault_key.public_key_bytes(),
             proposer_ed25519_sig: fx.fault_key.sign(&digest).to_vec(),
             proposer_pq_sig: Vec::new(),
@@ -1241,9 +1289,11 @@ mod tests {
     }
 
     fn make_fixture() -> MultiProverFixture {
-        let (stark, program_hash, pre_root, post_root) = build_real_stark_leg();
-        let fault_key = KeyPair::generate().unwrap();
-        let committee_keys: Vec<KeyPair> = (0..4).map(|_| KeyPair::generate().unwrap()).collect();
+        let (stark, program_hash, claim) = build_real_stark_leg();
+        let fault_key = KeyPair::from_seed(&[0xE0; 32]).unwrap();
+        let committee_keys: Vec<KeyPair> = (0xE1..=0xE4)
+            .map(|seed| KeyPair::from_seed(&[seed; 32]).unwrap())
+            .collect();
         let measurement = [0x7A; 32];
         let pinned = PinnedMultiProverConfig {
             stark_program_hash: program_hash,
@@ -1266,14 +1316,6 @@ mod tests {
                 .collect(),
             require_canonical_stark_set: false,
             require_pq_leg: true,
-        };
-        let claim = RollupBatchClaim {
-            batch_index: BATCH_INDEX,
-            l1_batch_hash: [0xC3; 32],
-            pre_state_root: pre_root,
-            post_state_root: post_root,
-            withdrawal_root: stark.withdrawal_root,
-            batch_timestamp_secs: BATCH_TS,
         };
         MultiProverFixture {
             pinned,
@@ -1312,6 +1354,7 @@ mod tests {
 
     #[test]
     fn multiprover_settles_instant_stark_plus_classical_committee_and_passes_admission() {
+        let _open = super::super::stark_admission::OpenStarkContinuityForTest::new();
         let fx = make_fixture();
         let committee = sign_committee_leg(&fx, fx.claim.post_state_root, fx.claim.withdrawal_root);
         let bundle = MultiProverEvidence {
@@ -1354,10 +1397,7 @@ mod tests {
         .expect("a verified attestation has a canonical proof shape");
         assert_eq!(att.state_root, fx.claim.post_state_root);
         assert_eq!(att.attested_event_root, Some(fx.claim.withdrawal_root));
-        assert_eq!(
-            facts.count(ObservedScheme::Scheme(SchemeId::BUDZERO_STARK_V2)),
-            1
-        );
+        assert_eq!(facts.count(ObservedScheme::Proof(AssumptionClass::Hash)), 1);
         assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ED25519)), 1);
         // The committee co-signs with Ed25519 alone: the post-quantum
         // co-signature profile is retired, so only the STARK leg is
@@ -1370,6 +1410,7 @@ mod tests {
 
     #[test]
     fn multiprover_refuses_single_leg_premature_fault_window_and_halts_on_disagreement() {
+        let _open = super::super::stark_admission::OpenStarkContinuityForTest::new();
         let fx = make_fixture();
         let adapter = HeterogeneousMultiProverAdapter::new(NET, Some(fx.pinned.clone()));
 
@@ -1486,6 +1527,9 @@ mod tests {
             matches!(
                 att2.security,
                 SecurityBacking::SignatureSet {
+                    signers: 2,
+                    required: 2,
+                    total_weight: 3,
                     slashable: false,
                     ..
                 }
@@ -1501,5 +1545,249 @@ mod tests {
             ),
             "require_slashable=true must fail closed with UnslashableBacking"
         );
+    }
+
+    /// With the switch closed the STARK leg is verified but not counted: STARK
+    /// plus one other family is one counted family, and two are required. The
+    /// production position is open.
+    #[test]
+    fn multiprover_stark_leg_is_not_counted_while_admission_is_closed() {
+        assert!(
+            super::super::stark_admission::stark_continuity_admission_open(),
+            "the production position of the switch is open"
+        );
+        let _closed = super::super::stark_admission::ClosedStarkContinuityForTest::new();
+        let fx = make_fixture();
+        let committee = sign_committee_leg(&fx, fx.claim.post_state_root, fx.claim.withdrawal_root);
+        let bundle = MultiProverEvidence {
+            claim: fx.claim.clone(),
+            stark_leg: Some(fx.stark.clone()),
+            fault_leg: None,
+            committee_leg: Some(committee),
+        };
+        let raw = RawConsensusEvidence {
+            adapter: AdapterId::from_name(ADAPTER_NAME),
+            network: NET.into(),
+            evidence_version: EVIDENCE_VERSION,
+            declared_height: fx.claim.batch_index,
+            declared_root: fx.claim.post_state_root,
+            payload: encode_multiprover_evidence(&bundle).unwrap(),
+            submitter: crate::core::address::Address([0x09; 32]),
+        };
+        let adapter = HeterogeneousMultiProverAdapter::new(NET, Some(fx.pinned));
+        let policy = VerificationPolicy {
+            min_depth: 0,
+            max_age: 3_600,
+            now: BATCH_TS + 12,
+            require_declared_match: true,
+            require_slashable: false,
+        };
+        let err = adapter.verify(&raw, &policy).unwrap_err();
+        assert!(
+            matches!(&err, AdapterError::ConsensusRule { rule } if rule.contains("1 counted of 2 present")),
+            "the STARK leg must not count toward the quorum: {err:?}"
+        );
+        // The same bundle settles once the switch is open, so the refusal
+        // above is the switch and nothing else.
+        let _open = super::super::stark_admission::OpenStarkContinuityForTest::new();
+        adapter.verify(&raw, &policy).expect("settles when counted");
+    }
+
+    /// The verdict on `bundle` once the fault window of an honest batch is over.
+    fn settle(
+        pinned: PinnedMultiProverConfig,
+        bundle: &MultiProverEvidence,
+    ) -> Result<FinalityAttestation, AdapterError> {
+        let raw = RawConsensusEvidence {
+            adapter: AdapterId::from_name(ADAPTER_NAME),
+            network: NET.into(),
+            evidence_version: EVIDENCE_VERSION,
+            declared_height: bundle.claim.batch_index,
+            declared_root: bundle.claim.post_state_root,
+            payload: encode_multiprover_evidence(bundle).unwrap(),
+            submitter: crate::core::address::Address([0x09; 32]),
+        };
+        let policy = VerificationPolicy {
+            min_depth: 0,
+            max_age: 2 * WINDOW_SECS,
+            now: BATCH_TS + 60 + WINDOW_SECS,
+            require_declared_match: true,
+            require_slashable: false,
+        };
+        HeterogeneousMultiProverAdapter::new(NET, Some(pinned)).verify(&raw, &policy)
+    }
+
+    /// The proof says nothing about a withdrawal root it was not made for, so
+    /// one proposer beside it is one family, not two.
+    #[test]
+    fn a_stark_proof_does_not_vouch_for_another_withdrawal_root() {
+        let mut fx = make_fixture();
+        let honest = MultiProverEvidence {
+            claim: fx.claim.clone(),
+            stark_leg: Some(fx.stark.clone()),
+            fault_leg: Some(sign_fault_leg(
+                &fx,
+                fx.claim.post_state_root,
+                fx.claim.withdrawal_root,
+            )),
+            committee_leg: None,
+        };
+        settle(fx.pinned.clone(), &honest).expect("the honest batch settles");
+
+        let forgeries: [fn(&mut RollupBatchClaim); 2] = [
+            |claim| claim.withdrawal_root = [0xBA; 32],
+            |claim| claim.l1_batch_hash = [0xBA; 32],
+        ];
+        for forge in forgeries {
+            let claim = fx.claim.clone();
+            forge(&mut fx.claim);
+            let mut stark = fx.stark.clone();
+            stark.withdrawal_root = fx.claim.withdrawal_root;
+            let forged = MultiProverEvidence {
+                claim: fx.claim.clone(),
+                stark_leg: Some(stark),
+                fault_leg: Some(sign_fault_leg(
+                    &fx,
+                    fx.claim.post_state_root,
+                    fx.claim.withdrawal_root,
+                )),
+                committee_leg: None,
+            };
+            let err = settle(fx.pinned.clone(), &forged).expect_err("one proposer is not enough");
+            assert!(
+                matches!(&err, AdapterError::ConsensusRule { rule } if rule.contains("does not bind")),
+                "{err:?}"
+            );
+            fx.claim = claim;
+        }
+    }
+
+    /// The batch travels in words the prover picks. A pinned guest that never
+    /// reads them would certify any withdrawal root next to the same run.
+    #[test]
+    fn a_pinned_guest_blind_to_the_batch_is_refused() {
+        let mut fx = make_fixture();
+        assert!(verify_stark_leg(NET, &fx.pinned, &fx.claim, &fx.stark).is_ok());
+        fx.stark.program.remove(0);
+        let blind = bud_proof::canonical_set::program_hash_of(&fx.stark.program);
+        fx.stark.inputs.program_hash = blind;
+        fx.pinned.stark_program_hash = blind;
+        let err = verify_stark_leg(NET, &fx.pinned, &fx.claim, &fx.stark).unwrap_err();
+        assert!(
+            matches!(&err, AdapterError::ConsensusRule { rule } if rule.contains("never reads")),
+            "{err:?}"
+        );
+    }
+
+    /// The batch time decides how old the evidence is, so whoever submits it
+    /// must not be the one who writes it.
+    /// The challenge window runs in block time. The `now` a registrant writes
+    /// into its policy neither ends the window early nor keeps it open.
+    #[test]
+    fn a_registrant_cannot_choose_when_the_challenge_window_ends() {
+        let fx = make_fixture();
+        let fault = sign_fault_leg(&fx, fx.claim.post_state_root, fx.claim.withdrawal_root);
+        let bundle = MultiProverEvidence {
+            claim: fx.claim.clone(),
+            stark_leg: Some(fx.stark.clone()),
+            fault_leg: Some(fault),
+            committee_leg: None,
+        };
+        let evidence = RawConsensusEvidence {
+            adapter: AdapterId::from_name(ADAPTER_NAME),
+            network: NET.into(),
+            evidence_version: EVIDENCE_VERSION,
+            declared_height: fx.claim.batch_index,
+            declared_root: fx.claim.post_state_root,
+            payload: encode_multiprover_evidence(&bundle).unwrap(),
+            submitter: crate::core::address::Address([0x09; 32]),
+        };
+        let adapter = HeterogeneousMultiProverAdapter::new(NET, Some(fx.pinned));
+        for registered_now in [0, u64::MAX] {
+            let registered = VerificationPolicy::proven(registered_now);
+            let at = |block_unix_secs| {
+                let policy = crate::cross_domain::external::clocked_policy(
+                    &registered,
+                    None,
+                    &adapter,
+                    &evidence,
+                    block_unix_secs,
+                );
+                adapter.verify(&evidence, &policy)
+            };
+            assert!(matches!(
+                at(BATCH_TS + 120),
+                Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("challenge period active")
+            ));
+            assert!(at(BATCH_TS + 60 + WINDOW_SECS).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_batch_cannot_be_dated_anew_by_its_submitter() {
+        let mut fx = make_fixture();
+        fx.pinned.require_pq_leg = false;
+        let honest = MultiProverEvidence {
+            claim: fx.claim.clone(),
+            stark_leg: None,
+            fault_leg: Some(sign_fault_leg(
+                &fx,
+                fx.claim.post_state_root,
+                fx.claim.withdrawal_root,
+            )),
+            committee_leg: Some(sign_committee_leg(
+                &fx,
+                fx.claim.post_state_root,
+                fx.claim.withdrawal_root,
+            )),
+        };
+        settle(fx.pinned.clone(), &honest).expect("the honest batch settles");
+        let mut dated = honest;
+        dated.claim.batch_timestamp_secs += 30;
+        assert!(matches!(
+            settle(fx.pinned.clone(), &dated),
+            Err(AdapterError::Crypto { .. })
+        ));
+        dated.fault_leg = None;
+        dated.stark_leg = Some(fx.stark.clone());
+        assert!(settle(fx.pinned, &dated).is_err());
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let fx = make_fixture();
+        let committee_leg =
+            sign_committee_leg(&fx, fx.claim.post_state_root, fx.claim.withdrawal_root);
+        let bundle = MultiProverEvidence {
+            claim: fx.claim.clone(),
+            stark_leg: Some(fx.stark.clone()),
+            fault_leg: None,
+            committee_leg: Some(committee_leg),
+        };
+        let golden = RawConsensusEvidence {
+            adapter: AdapterId::from_name(ADAPTER_NAME),
+            network: NET.into(),
+            evidence_version: EVIDENCE_VERSION,
+            declared_height: fx.claim.batch_index,
+            declared_root: fx.claim.post_state_root,
+            payload: encode_multiprover_evidence(&bundle).expect("encodes"),
+            submitter: crate::core::address::Address([0x09; 32]),
+        };
+        let pinned = fx.pinned;
+        let policy = VerificationPolicy {
+            min_depth: 0,
+            require_declared_match: true,
+            max_age: 3_600,
+            now: BATCH_TS + 12,
+            require_slashable: false,
+        };
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::HeterogeneousMultiProver {
+                network: golden.network.clone(),
+                pinned: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

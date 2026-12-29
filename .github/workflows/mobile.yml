@@ -6,7 +6,7 @@ on:
     paths:
       - "mobile/android/**"
       - "mobile/tools/**"
-      - "src/registry/mobile_runtime.rs"
+      - "mobile/core/**"
       - "xtask/gates/src/gates/mobile_validator_apps.rs"
       - ".github/workflows/mobile.yml"
   workflow_dispatch:
@@ -48,11 +48,8 @@ jobs:
           cargo clippy --locked --manifest-path mobile/tools/log-analyzer/Cargo.toml --all-targets -- -D warnings
           cargo test --locked --manifest-path mobile/tools/log-analyzer/Cargo.toml
 
-      - name: Install protoc
-        run: python3 .github/scripts/install_protoc.py
-
-      - name: Test shared mobile runtime
-        run: cargo test --lib registry::mobile_runtime::tests --locked -- --nocapture
+      - name: Test the duty core the applications link
+        run: cargo test --locked --manifest-path mobile/core/Cargo.toml
 
       - name: Verify mobile application invariants
         run: |

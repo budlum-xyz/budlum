@@ -26,6 +26,12 @@ jobs:
     name: B.U.D. real size (4 GiB, 16 GiB, RaptorQ acceptance)
     runs-on: ubuntu-latest
     timeout-minutes: 180
+    env:
+      # Linking the node's tests with the release profile's whole-program
+      # optimisation took 35 minutes a build and the job has three; what is
+      # measured here is memory and bytes.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,18 +46,42 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: bud-real-size
+          workspaces: |
+            .
+            crates/bud-core
       - name: Real-size tests (release)
         # The grep refuses a run that matched none of the three tests: a
         # renamed test must not turn the nightly into an empty green.
         run: |
           set -euo pipefail
-          cargo test --release --lib -- --ignored bud::segment::tests::bud_old_ceilings_are_gone bud::segment::tests::bud_sixteen_gib_object bud::fountain::tests::bud_fountain_acceptance_suite 2>&1 | tee /tmp/bud-nightly.log
+          # The storage core has a crate of its own; the node re-exports it.
+          cargo test --release --locked --manifest-path crates/bud-core/Cargo.toml --lib -- --ignored \
+            segment::tests::bud_old_ceilings_are_gone segment::tests::bud_sixteen_gib_object \
+            fountain::tests::bud_fountain_acceptance_suite 2>&1 | tee /tmp/bud-nightly.log
           for name in bud_old_ceilings_are_gone bud_sixteen_gib_object bud_fountain_acceptance_suite; do
             grep -Eq "${name} \.\.\. ok" /tmp/bud-nightly.log || {
               echo "::error::real-size test $name did not pass"
               exit 1
             }
           done
+      - name: Gateway upload of 4 GiB within 256 MB of memory (release)
+        run: |
+          set -euo pipefail
+          BUD_STREAM_TEST_BYTES=4294967296 cargo test --release --test bud_gateway_memory 2>&1 | tee /tmp/bud-gateway.log
+          grep -Eq 'a_four_gib_gateway_upload_holds_one_segment_in_memory \.\.\. ok' /tmp/bud-gateway.log || {
+            echo "::error::the 4 GiB gateway upload did not pass"
+            exit 1
+          }
+      - name: A lost segment of a 1 GiB object through its outer group (release)
+        run: |
+          set -euo pipefail
+          BUD_OUTER_TEST_BYTES=1073741824 cargo test --release --lib -- --exact --nocapture \
+            tests::bud_outer::a_one_gib_object_survives_the_loss_of_a_whole_segment 2>&1 | tee /tmp/bud-outer.log
+          grep -Eq '^test result: ok\. 1 passed' /tmp/bud-outer.log || {
+            echo "::error::the lost segment did not come back"
+            exit 1
+          }
+          grep -E 'outer repair: ' /tmp/bud-outer.log >> "$GITHUB_STEP_SUMMARY"
       - name: Party call at 250 KB/s for ten minutes (release)
         # Two nodes on one machine, 250 ms windows: from push to the opened
         # bytes at the other party the 95th percentile stays under the
@@ -67,10 +97,13 @@ jobs:
   bud-rehearsal-large:
     name: B.U.D. large round trips on a running chain (64 MiB + 1, 4 GiB sealed)
     runs-on: ubuntu-24.04
-    # The native rehearsal with its storage steps (about two hours on debug
-    # binaries, less on release), then 4 GiB written, coded, delivered to
-    # every holder and read back.
-    timeout-minutes: 300
+    # The native rehearsal with its storage steps, then 4 GiB written, coded,
+    # delivered to every holder and read back. The 4 GiB put and get are about
+    # 55,000 calls through one door, which takes 600 a minute from one
+    # address: at least an hour and a half on their own. The rehearsal step
+    # stops first, so the steps after it still keep what it left. The ceremony
+    # keys come from the cache or are made in their own step.
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -87,17 +120,52 @@ jobs:
       - name: Build release binaries and tools
         run: |
           set -euo pipefail
-          cargo build --release --locked --bin budlum-core --bin bud --bin budlum-faucet --bin budlum-indexer --bin budlum-gateway
+          cargo build --release --locked --bin budlum-core --bin bud --bin budlum-faucet --bin budlum-indexer --bin budlum-gateway --bin budlum-light
           cargo build --release --locked --manifest-path xtask/tools/Cargo.toml
-      - name: Native rehearsal with the large round trips
+      - name: Prepared ceremony keys
+        id: keys
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/budlum-ceremony-keys
+          key: ceremony-keys-${{ hashFiles('crates/budl/src/**', 'src/consensus/ldf/params.rs', 'src/consensus/ldf/sig.rs', 'src/consensus/ldf/leaf_rows.rs', 'src/consensus/ldf/work_key.rs', 'src/crypto/key_file.rs', 'src/crypto/primitives.rs', 'src/chain/genesis_ceremony.rs', 'src/domain/quorum_keys.rs', 'xtask/tools/src/testnet_rehearsal_keys.rs') }}
+      - name: Make the ceremony keys that are missing
         run: |
           set -euo pipefail
           ./xtask/tools/target/release/budlum-tools testnet-rehearsal \
-            --local --large --bin-dir target/release --report target/testnet-large-rehearsal.md
+            --prepare /tmp/budlum-ceremony-keys --bin-dir target/release
+      # Saved before the scenarios: a red scenario must not cost the next run
+      # the keys.
+      - name: Keep the ceremony keys for the next run
+        if: steps.keys.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/budlum-ceremony-keys
+          key: ${{ steps.keys.outputs.cache-primary-key }}
+      - name: Native rehearsal with the large round trips
+        timeout-minutes: 240
+        run: |
+          set -euo pipefail
+          ./xtask/tools/target/release/budlum-tools testnet-rehearsal \
+            --local --large --bin-dir target/release --ceremony /tmp/budlum-ceremony-keys --report target/testnet-large-rehearsal.md
       - name: Keep the large rehearsal report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: testnet-large-rehearsal-report
-          path: target/testnet-large-rehearsal.md
+          # The nodes' own logs too: a report says what the client saw.
+          path: |
+            target/testnet-large-rehearsal.md
+            target/testnet-rehearsal-logs
+          if-no-files-found: warn
+      # A failed scenario copies the node logs into target/; a rehearsal
+      # stopped at its time limit copies nothing, so its node logs and
+      # machine.log are taken from the stack's work directory.
+      - name: Keep the node logs of a failed or stopped large rehearsal
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: testnet-large-rehearsal-logs
+          path: |
+            target/testnet-rehearsal-logs/
+            /tmp/budlum-rehearsal-*/logs/*.log
           if-no-files-found: warn

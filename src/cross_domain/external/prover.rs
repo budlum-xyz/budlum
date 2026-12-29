@@ -94,6 +94,13 @@ impl ProverBond {
         self.bond_atoms
     }
 
+    /// Whether this bond backs anything new: it holds atoms and has not begun
+    /// to leave.
+    #[must_use]
+    pub(crate) const fn stands(&self) -> bool {
+        self.bond_atoms > 0 && self.unbonding_epoch.is_none()
+    }
+
     /// Whether this bond's exit has served the whole unbonding window at
     /// `epoch`. A bond that never began to leave is never withdrawable.
     #[must_use]
@@ -282,8 +289,10 @@ pub struct DomainEconomics {
     pub routing_ceiling_atoms: u128,
     pub fee: ProverFee,
     pub challenge: ChallengeReward,
-    /// How many heights a prover has to wait before withdrawing a bond. A bond
-    /// that can be pulled the moment a lie is detected is not a bond.
+    /// The waiting period the registrant states. Nothing reads it: a bond
+    /// leaves only after the chain's own evidence window
+    /// (`RegistryParams::unbonding_epochs`), which no registrant can shorten.
+    /// The field stays because registrations are signed over it.
     pub unbonding_heights: u64,
 }
 

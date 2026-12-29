@@ -101,8 +101,7 @@ impl std::fmt::Display for QuantumAccountRegistryError {
 
 impl std::error::Error for QuantumAccountRegistryError {}
 
-/// Convenience: upper bound on live quantum accounts in [`QuantumAccountRegistry`].
-pub const MAX_QUANTUM_ACCOUNTS: usize = 100_000;
+pub(crate) const MAX_QUANTUM_ACCOUNTS: usize = 100_000;
 
 fn canonical_usize(value: usize) -> [u8; 8] {
     match u64::try_from(value) {

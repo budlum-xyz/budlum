@@ -1,0 +1,1157 @@
+# The corpus the QR video machine is measured on.
+#
+# `cargo run --release --manifest-path xtask/tools/Cargo.toml -- qrv-corpus measure <dir>`
+# reads the files from <dir> by `name`, holds each to `sha256`, stores it as a
+# QR video, plays the video back and compares. A row with `tree` is a file of
+# this repository and is measured without <dir>.
+#
+# `repository`, `commit` and `path` say where the file was found and its digest
+# checked. A row whose `source` is only described was measured when the machine
+# was designed; no public copy was found again, so `license` is "unverified".
+# The corpus holds no file of this kind yet: a film or photograph taken with
+# the project's own iPhone or Samsung, and a tiled HEVC film.
+
+[[file]]
+name = "tree/report.zip"
+class = "package"
+bytes = 3359
+sha256 = "dce859597a6a4c200095ddb404f9119344f0673c855dd544e4db3b323ea7174f"
+source = "written for the tests"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+tree = "crates/bud-qrv/tests/data/report.zip"
+
+[[file]]
+name = "tree/report2.zip"
+class = "package"
+bytes = 3370
+sha256 = "68209481b55c4e20801f865fbd68233ba0282aa97056da179236f78cb652d14e"
+source = "the next version of report.zip"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+tree = "crates/bud-qrv/tests/data/report2.zip"
+
+[[file]]
+name = "tree/archive.zip"
+class = "package"
+bytes = 2656
+sha256 = "3fb87673ecdf8cae5416690bb490eeff998e39afc17ad65525e739f2281eddd6"
+source = "written for the tests"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+tree = "crates/bud-qrv/tests/data/archive.zip"
+
+[[file]]
+name = "tree/document.pdf"
+class = "document"
+bytes = 2647
+sha256 = "6b925f66e22638ef7642b1db19e3b5f2f46ce4c794232048f772c8113c3fa977"
+source = "written for the tests"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+tree = "crates/bud-qrv/tests/data/document.pdf"
+
+[[file]]
+name = "tree/colour.png"
+class = "picture-png"
+bytes = 7175
+sha256 = "48a789d12882908ead614327b0fc8819744571220fcde6f95c5a1461a8cf0855"
+source = "written for the tests"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+tree = "crates/bud-qrv/tests/data/colour.png"
+
+[[file]]
+name = "tree/photo.jpg"
+class = "photo-web"
+bytes = 1170
+sha256 = "54f1722013c2fb05978ac6b92505aeb4b6460de013e583ecc3a8b44df4fa3ae2"
+source = "written for the tests"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+tree = "crates/bud-qrv/tests/data/photo.jpg"
+
+[[file]]
+name = "tree/kahve.jpg"
+class = "photo-web"
+bytes = 103579
+sha256 = "dd8bb6e4ae34deabeb4337a0a71c42939a13e20d88a23853bb0f628f403a1f7c"
+source = "Rachel Michetti, scikit-image `coffee`"
+license = "CC0-1.0"
+tree = "crates/bud-mix/album/kahve.jpg"
+
+[[file]]
+name = "tree/kedi.jpg"
+class = "photo-web"
+bytes = 27255
+sha256 = "4d0169c5aee1e7aa69698d7465766522f455c85a521f484bb29876453e8b3b1a"
+source = "Stéfan van der Walt, scikit-image `chelsea`"
+license = "CC0-1.0"
+tree = "crates/bud-mix/album/kedi.jpg"
+
+[[file]]
+name = "tree/cabac.mp4"
+class = "film-h264"
+bytes = 2998
+sha256 = "93614995adbf7a05af059ccc1aa55aead2f778798dcee94e2f7ff6b34de0aa29"
+source = "generated for the tests"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+tree = "crates/bud-mix/tests/data/cabac.mp4"
+
+[[file]]
+name = "tree/cavlc.mp4"
+class = "film-h264"
+bytes = 2705
+sha256 = "5d772e3550fdbe5eda0aef11fb1a98630a4fe230a89b06b3487952ca3d0f59a8"
+source = "generated for the tests"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+tree = "crates/bud-mix/tests/data/cavlc.mp4"
+
+[[file]]
+name = "tree/waves.mp4"
+class = "film-hevc"
+bytes = 7578
+sha256 = "83d960d3d91aff08df788ae51f645ebc7cc3fc2c8c7c89b70d9548bffde3347a"
+source = "generated for the tests"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+tree = "crates/bud-mix/tests/data/waves.mp4"
+
+[[file]]
+name = "tree/ten_bits.mp4"
+class = "film-hevc"
+bytes = 5082
+sha256 = "e252f1fc17d61a35c1bf5b1c6959601514e0a4d0a659b7b7e58f48a80a1b1489"
+source = "generated for the tests"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+tree = "crates/bud-mix/tests/data/ten_bits.mp4"
+
+[[file]]
+name = "video/and_8k24fps_300ms.mp4"
+class = "film-h264"
+bytes = 3506112
+sha256 = "3f991815fb73e64572a3b7c15e328a5010f34b880dd51f3bf9f7721c61d7627f"
+source = "androidx/media"
+license = "Apache-2.0"
+repository = "https://github.com/androidx/media"
+commit = "c2ad13e8f34b72c4b4bf63bfa0af811e0f129e14"
+path = "libraries/test_data/src/test/assets/media/mp4/8k24fps_300ms.mp4"
+
+[[file]]
+name = "video/and_bbb_800x640_768kbps_30fps_avc_non_reference_3b.mp4"
+class = "film-h264"
+bytes = 418234
+sha256 = "fbeb4b3e229fbb07790e7bc9572b41b520a1182bd029b1459b8fd7ffd7fd6658"
+source = "androidx/media"
+license = "Apache-2.0"
+repository = "https://github.com/androidx/media"
+commit = "c2ad13e8f34b72c4b4bf63bfa0af811e0f129e14"
+path = "libraries/test_data/src/test/assets/media/mp4/bbb_800x640_768kbps_30fps_avc_non_reference_3b.mp4"
+
+[[file]]
+name = "video/and_bbb_800x640_768kbps_30fps_avc_pyramid_3b.mp4"
+class = "film-h264"
+bytes = 408481
+sha256 = "9c7a64263694f9084bfa016ccf8f7bccacf0c81f4298f51ae940b63783f5d840"
+source = "androidx/media"
+license = "Apache-2.0"
+repository = "https://github.com/androidx/media"
+commit = "c2ad13e8f34b72c4b4bf63bfa0af811e0f129e14"
+path = "libraries/test_data/src/test/assets/media/mp4/bbb_800x640_768kbps_30fps_avc_pyramid_3b.mp4"
+
+[[file]]
+name = "video/and_checkerboard_854x356_avc_baseline.mp4"
+class = "film-h264"
+bytes = 3870775
+sha256 = "e173783d2ef4d9f8164d43678fcb0770243be40f24f8a57e9e8d527d5d71adb8"
+source = "androidx/media"
+license = "Apache-2.0"
+repository = "https://github.com/androidx/media"
+commit = "c2ad13e8f34b72c4b4bf63bfa0af811e0f129e14"
+path = "libraries/test_data/src/test/assets/media/mp4/checkerboard_854x356_avc_baseline.mp4"
+
+[[file]]
+name = "video/and_h264_1080p_30fps_10sec.mp4"
+class = "film-h264"
+bytes = 28238440
+sha256 = "e14a13a6f2312fd3932b1d2dfeb5478442d911c37eb264d27d819b255a13738e"
+source = "androidx/media"
+license = "Apache-2.0"
+repository = "https://github.com/androidx/media"
+commit = "c2ad13e8f34b72c4b4bf63bfa0af811e0f129e14"
+path = "libraries/test_data/src/test/assets/media/mp4/h264_1080p_30fps_10sec.mp4"
+
+[[file]]
+name = "video/and_h264_4k_30fps_10sec.mp4"
+class = "film-h264"
+bytes = 61443372
+sha256 = "b145dd8422467cc0d39a83f9f0c0c4d2491d444078564fe0cca898d914374c4a"
+source = "androidx/media"
+license = "Apache-2.0"
+repository = "https://github.com/androidx/media"
+commit = "c2ad13e8f34b72c4b4bf63bfa0af811e0f129e14"
+path = "libraries/test_data/src/test/assets/media/mp4/h264_4k_30fps_10sec.mp4"
+
+[[file]]
+name = "video/and_internal_emulator_transformer_output.mp4"
+class = "film-h264"
+bytes = 2538271
+sha256 = "47264ff2b84c81452ea7f30b7c973c7317c5e97d5c7d79504e56b97884a5013f"
+source = "androidx/media"
+license = "Apache-2.0"
+repository = "https://github.com/androidx/media"
+commit = "c2ad13e8f34b72c4b4bf63bfa0af811e0f129e14"
+path = "libraries/test_data/src/test/assets/media/mp4/internal_emulator_transformer_output.mp4"
+
+[[file]]
+name = "video/and_long_1080p_lowbitrate.mp4"
+class = "film-h264"
+bytes = 816689
+sha256 = "be7a89af42b9904c0854a6e1db873c64d13aca1d4e587e50dd9d000720aeb6e5"
+source = "androidx/media"
+license = "Apache-2.0"
+repository = "https://github.com/androidx/media"
+commit = "c2ad13e8f34b72c4b4bf63bfa0af811e0f129e14"
+path = "libraries/test_data/src/test/assets/media/mp4/long_1080p_lowbitrate.mp4"
+
+[[file]]
+name = "video/and_midroll-5s.mp4"
+class = "film-h264"
+bytes = 14534
+sha256 = "2c5616cdbd168f77b1e5471ae4c4339cf1f59e87df5d341b1011e0e22b8e4c2e"
+source = "androidx/media"
+license = "Apache-2.0"
+repository = "https://github.com/androidx/media"
+commit = "c2ad13e8f34b72c4b4bf63bfa0af811e0f129e14"
+path = "libraries/test_data/src/test/assets/media/mp4/midroll-5s.mp4"
+
+[[file]]
+name = "video/and_mv_with_2_top_shots.mp4"
+class = "film-h264"
+bytes = 3064090
+sha256 = "35f1c95f13a5a4482e9a437ec719f9a97117baf071f9571a72d6b68e7ac806db"
+source = "androidx/media"
+license = "Apache-2.0"
+repository = "https://github.com/androidx/media"
+commit = "c2ad13e8f34b72c4b4bf63bfa0af811e0f129e14"
+path = "libraries/test_data/src/test/assets/media/mp4/mv_with_2_top_shots.mp4"
+
+[[file]]
+name = "video/and_pixel7_videoOnly_cleaned.mp4"
+class = "film-h264"
+bytes = 3416691
+sha256 = "48f7d947b95c72495d776dd8b6eae0996eb930703c7f435f90de5b8bfc7c88a3"
+source = "androidx/media"
+license = "Apache-2.0"
+repository = "https://github.com/androidx/media"
+commit = "c2ad13e8f34b72c4b4bf63bfa0af811e0f129e14"
+path = "libraries/test_data/src/test/assets/media/mp4/pixel7_videoOnly_cleaned.mp4"
+
+[[file]]
+name = "video/and_portrait_4k60.mp4"
+class = "film-h264"
+bytes = 2494339
+sha256 = "521337fca186aeb7b8b08462452e90cf3efa515ff0215f42f63aa62d738f5cf3"
+source = "androidx/media"
+license = "Apache-2.0"
+repository = "https://github.com/androidx/media"
+commit = "c2ad13e8f34b72c4b4bf63bfa0af811e0f129e14"
+path = "libraries/test_data/src/test/assets/media/mp4/portrait_4k60.mp4"
+
+[[file]]
+name = "video/and_sample.mp4"
+class = "film-h264"
+bytes = 101674
+sha256 = "6aecd03e411743feec6e9d2bb0209ada82f176ad45a4a44cbd2df0ee8290c8f6"
+source = "androidx/media"
+license = "Apache-2.0"
+repository = "https://github.com/androidx/media"
+commit = "c2ad13e8f34b72c4b4bf63bfa0af811e0f129e14"
+path = "libraries/test_data/src/test/assets/media/mp4/sample.mp4"
+
+[[file]]
+name = "video/and_sample_android_slow_motion.mp4"
+class = "film-h264"
+bytes = 43481
+sha256 = "fedca80d5d779f5fabbff2040a2c7ebf72bbac85fb8ecc6024df5c6307997793"
+source = "androidx/media"
+license = "Apache-2.0"
+repository = "https://github.com/androidx/media"
+commit = "c2ad13e8f34b72c4b4bf63bfa0af811e0f129e14"
+path = "libraries/test_data/src/test/assets/media/mp4/sample_android_slow_motion.mp4"
+
+[[file]]
+name = "video/and_sample_portrait.mp4"
+class = "film-h264"
+bytes = 100772
+sha256 = "cc1af231e259c118e8c50ed427827c6a7d547487f8c94e0b8e9dc79183b9d837"
+source = "androidx/media"
+license = "Apache-2.0"
+repository = "https://github.com/androidx/media"
+commit = "c2ad13e8f34b72c4b4bf63bfa0af811e0f129e14"
+path = "libraries/test_data/src/test/assets/media/mp4/sample_portrait.mp4"
+
+[[file]]
+name = "video/and_sample_rotate_and_reflect.mp4"
+class = "film-h264"
+bytes = 101674
+sha256 = "4a0d7400ea659261820cb938b50ac6eec862ca5ec3bc7c86d9a74b74ca916b9f"
+source = "androidx/media"
+license = "Apache-2.0"
+repository = "https://github.com/androidx/media"
+commit = "c2ad13e8f34b72c4b4bf63bfa0af811e0f129e14"
+path = "libraries/test_data/src/test/assets/media/mp4/sample_rotate_and_reflect.mp4"
+
+[[file]]
+name = "video/and_sample_sef_slow_motion.mp4"
+class = "film-h264"
+bytes = 53149
+sha256 = "5d262b010cf85f7155df54f1ae4c1b84ebfd915c7142bfffd81102c8b6c15758"
+source = "androidx/media"
+license = "Apache-2.0"
+repository = "https://github.com/androidx/media"
+commit = "c2ad13e8f34b72c4b4bf63bfa0af811e0f129e14"
+path = "libraries/test_data/src/test/assets/media/mp4/sample_sef_slow_motion.mp4"
+
+[[file]]
+name = "video/and_sample_with_increasing_timestamps_320w_240h_5s.mp4"
+class = "film-h264"
+bytes = 545327
+sha256 = "8d91320b0b2255a45630532c3416f72f7acce492647e64a9244f7ec1bc0a2426"
+source = "androidx/media"
+license = "Apache-2.0"
+repository = "https://github.com/androidx/media"
+commit = "c2ad13e8f34b72c4b4bf63bfa0af811e0f129e14"
+path = "libraries/test_data/src/test/assets/media/mp4/sample_with_increasing_timestamps_320w_240h_5s.mp4"
+
+[[file]]
+name = "video/and_trim_optimization_failure.mp4"
+class = "film-h264"
+bytes = 409048
+sha256 = "aefbbf1fa8564b4c1ae25b452c227a5835a0c2fe3609ead420c541f7b716f3ad"
+source = "androidx/media"
+license = "Apache-2.0"
+repository = "https://github.com/androidx/media"
+commit = "c2ad13e8f34b72c4b4bf63bfa0af811e0f129e14"
+path = "libraries/test_data/src/test/assets/media/mp4/trim_optimization_failure.mp4"
+
+[[file]]
+name = "video/basketball.mp4"
+class = "film-h264"
+bytes = 771052
+sha256 = "f23724a4370f06662665474d39596532d5b46300d4406fadbdbbb4ce61026b48"
+source = "pytorch/vision"
+license = "BSD-3-Clause (the videos: see test/assets/videos/README)"
+repository = "https://github.com/pytorch/vision"
+commit = "4174d08e42fb04453a373a1208bb086913347adf"
+path = "gallery/assets/basketball.mp4"
+
+[[file]]
+name = "video/cv_bbb.mp4"
+class = "film-h264"
+bytes = 315058
+sha256 = "4e28622467284da93f7575189c84f0e762b170bb7cf19667ca52929f93dcc238"
+source = "OpenCV test data, by the design document"
+license = "unverified"
+
+[[file]]
+name = "video/cv_negdts.mp4"
+class = "film-h264"
+bytes = 253277
+sha256 = "513f1df559c926da6d7811925f7795f764f3058a203c0fb6b29fc79466081698"
+source = "OpenCV test data, by the design document"
+license = "unverified"
+
+[[file]]
+name = "video/cv_rotated.mp4"
+class = "film-h264"
+bytes = 28513
+sha256 = "fbf61d51ea8a2d1218c4fb898c6b31acf661d578040dd964447532b1f66a6c77"
+source = "OpenCV test data, by the design document"
+license = "unverified"
+
+[[file]]
+name = "video/intel_car-detection.mp4"
+class = "film-h264"
+bytes = 2811553
+sha256 = "d31e0ebf194cc16e50eea784e7c3b0b1bb7976a4fb9b3fec26cb92a6704cca34"
+source = "intel-iot-devkit/sample-videos"
+license = "CC-BY-4.0"
+repository = "https://github.com/intel-iot-devkit/sample-videos"
+commit = "57978890822836f2b4743852f04f62fc511757e4"
+path = "car-detection.mp4"
+
+[[file]]
+name = "video/intel_classroom.mp4"
+class = "film-h264"
+bytes = 13548133
+sha256 = "a69bd5e39ff0e74286d13bcbfdadddd307b85decd2d9853db7518e0028785e31"
+source = "intel-iot-devkit/sample-videos"
+license = "CC-BY-4.0"
+repository = "https://github.com/intel-iot-devkit/sample-videos"
+commit = "57978890822836f2b4743852f04f62fc511757e4"
+path = "classroom.mp4"
+
+[[file]]
+name = "video/intel_head-pose-face-detection-female.mp4"
+class = "film-h264"
+bytes = 15628037
+sha256 = "e9290821ac0e0a186e8f5cae5e3b56e8062921642d46a5f65f1ca5b311811fc5"
+source = "intel-iot-devkit/sample-videos"
+license = "CC-BY-4.0"
+repository = "https://github.com/intel-iot-devkit/sample-videos"
+commit = "57978890822836f2b4743852f04f62fc511757e4"
+path = "head-pose-face-detection-female.mp4"
+
+[[file]]
+name = "video/intel_people-detection.mp4"
+class = "film-h264"
+bytes = 5482579
+sha256 = "18ffe8672d741e3e29c9d891d22c59d453720b086c25b35c88b393d55f92f693"
+source = "intel-iot-devkit/sample-videos"
+license = "CC-BY-4.0"
+repository = "https://github.com/intel-iot-devkit/sample-videos"
+commit = "57978890822836f2b4743852f04f62fc511757e4"
+path = "people-detection.mp4"
+
+[[file]]
+name = "video/kinetics_demo.mp4"
+class = "film-h264"
+bytes = 635539
+sha256 = "071e60535eaf0aed475ddac06269ee0cdfc4740158f22d9ccd2c3b93b42aa344"
+source = "open-mmlab/mmaction2"
+license = "Apache-2.0"
+repository = "https://github.com/open-mmlab/mmaction2"
+commit = "a5a167dff2399e2d182a60332325f9c0d4663517"
+path = "demo/demo.mp4"
+
+[[file]]
+name = "video/mdn_elf.mp4"
+class = "film-h264"
+bytes = 1857429
+sha256 = "12557560bb2aaf7d4c87136551d88e04d9630a2f1d28314338f3459e671f3772"
+source = "mdn/learning-area"
+license = "CC0-1.0"
+repository = "https://github.com/mdn/learning-area"
+commit = "21973263ba859ff3477919087b488157f9d618a6"
+path = "javascript/apis/client-side-storage/indexeddb/video-store/videos/elf.mp4"
+
+[[file]]
+name = "video/mdn_video.mp4"
+class = "film-h264"
+bytes = 834563
+sha256 = "d0502ba7824940e90424847cd6094c858bab778703e382a0fbb71db533e4ad30"
+source = "mdn/learning-area"
+license = "CC0-1.0"
+repository = "https://github.com/mdn/learning-area"
+commit = "21973263ba859ff3477919087b488157f9d618a6"
+path = "html/multimedia-and-embedding/tasks/audio-video/video.mp4"
+
+[[file]]
+name = "video/mma_t.mp4"
+class = "film-h264"
+bytes = 1352828
+sha256 = "38eff15224f44090631dc29b28804f5781c07c1a579e918a74d3e3bb9d12cb59"
+source = "open-mmlab/mmaction2"
+license = "Apache-2.0"
+repository = "https://github.com/open-mmlab/mmaction2"
+commit = "a5a167dff2399e2d182a60332325f9c0d4663517"
+path = "tests/data/test.mp4"
+
+[[file]]
+name = "video/mma_test.mp4"
+class = "film-h264"
+bytes = 579876
+sha256 = "ed105408e9bf71c202c1ddf08f05ff4cfb2f207a7d811d4d791126c415c00261"
+source = "open-mmlab/mmaction2"
+license = "Apache-2.0"
+repository = "https://github.com/open-mmlab/mmaction2"
+commit = "a5a167dff2399e2d182a60332325f9c0d4663517"
+path = "demo/test_video_structuralize.mp4"
+
+[[file]]
+name = "video/papagan.mp4"
+class = "film-h264"
+bytes = 728751
+sha256 = "5fde35f5a288ca86e216d2dc28188ab64b4560d3021f273faefdf0de80f38aa5"
+source = "an open repository, by the design document"
+license = "unverified"
+
+[[file]]
+name = "video/rabbit320.mp4"
+class = "film-h264"
+bytes = 834563
+sha256 = "d0502ba7824940e90424847cd6094c858bab778703e382a0fbb71db533e4ad30"
+source = "mdn/learning-area"
+license = "CC0-1.0"
+repository = "https://github.com/mdn/learning-area"
+commit = "21973263ba859ff3477919087b488157f9d618a6"
+path = "html/multimedia-and-embedding/tasks/audio-video/video.mp4"
+
+[[file]]
+name = "video/sintel.mp4"
+class = "film-h264"
+bytes = 22306323
+sha256 = "358447f332663e6f3794816e32b8072526fcba8bf8744dc7fb3387afb5b2fceb"
+source = "mdn/learning-area"
+license = "CC0-1.0"
+repository = "https://github.com/mdn/learning-area"
+commit = "21973263ba859ff3477919087b488157f9d618a6"
+path = "javascript/apis/video-audio/finished/video/sintel-short.mp4"
+
+[[file]]
+name = "video/yt_R6llTwEh07w.mp4"
+class = "film-h264"
+bytes = 863543
+sha256 = "dba2d9134b7614ddfbafae088bc54d4f1cd1eea528914ba4b5143e69cae6db1b"
+source = "pytorch/vision"
+license = "BSD-3-Clause (the videos: see test/assets/videos/README)"
+repository = "https://github.com/pytorch/vision"
+commit = "4174d08e42fb04453a373a1208bb086913347adf"
+path = "test/assets/videos/R6llTwEh07w.mp4"
+
+[[file]]
+name = "video/yt_SOX5yA1l24A.mp4"
+class = "film-h264"
+bytes = 560305
+sha256 = "d2dc17d708b367ddec88e7cbf8d432a2aab47c886df931db21b27fba90e1926f"
+source = "pytorch/vision"
+license = "BSD-3-Clause (the videos: see test/assets/videos/README)"
+repository = "https://github.com/pytorch/vision"
+commit = "4174d08e42fb04453a373a1208bb086913347adf"
+path = "test/assets/videos/SOX5yA1l24A.mp4"
+
+[[file]]
+name = "video/yt_WUzgd7C1pWA.mp4"
+class = "film-h264"
+bytes = 889619
+sha256 = "e6051b507d489e55cd8076c3c5fbeac5a33569ab0c2f8b8a0d8325ee2490f823"
+source = "pytorch/vision"
+license = "BSD-3-Clause (the videos: see test/assets/videos/README)"
+repository = "https://github.com/pytorch/vision"
+commit = "4174d08e42fb04453a373a1208bb086913347adf"
+path = "test/assets/videos/WUzgd7C1pWA.mp4"
+
+[[file]]
+name = "foto-kamera/Apple_iPhone_4.jpg"
+class = "photo-camera"
+bytes = 338025
+sha256 = "724e74af3f1faa527dee17a38521a3cdc9165b73416785eacdfe5fcf32a48899"
+source = "`exif-samples`, by the design document"
+license = "unverified"
+
+[[file]]
+name = "foto-kamera/Apple_iPhone_4S.jpg"
+class = "photo-camera"
+bytes = 4030142
+sha256 = "08809ff5bcc6e43fc1b6ddf776f48a05f9f7720e94c9f39d89024281c0818671"
+source = "`exif-samples`, by the design document"
+license = "unverified"
+
+[[file]]
+name = "foto-kamera/Apple_iPhone_5.jpg"
+class = "photo-camera"
+bytes = 2366947
+sha256 = "662e58cc178ebab64139d7cb6ef2fe7f23e2f18ccb96606f5f86827a653c53ba"
+source = "`exif-samples`, by the design document"
+license = "unverified"
+
+[[file]]
+name = "foto-kamera/Apple_iPhone_6.jpg"
+class = "photo-camera"
+bytes = 2590700
+sha256 = "b9b48cc85181b1d25c138ba84cdf9b38c03a1ef3d896f3aaf1f1199dc6e9e119"
+source = "`exif-samples`, by the design document"
+license = "unverified"
+
+[[file]]
+name = "foto-kamera/Apple_iPhone_6_plus.jpg"
+class = "photo-camera"
+bytes = 3676072
+sha256 = "f52322efa4a3a2f07ede875bfb1d6fde67d860d206d0bc80281d7f1626843c89"
+source = "`exif-samples`, by the design document"
+license = "unverified"
+
+[[file]]
+name = "foto-kamera/Canon_EOS_5D_Mark_II.jpg"
+class = "photo-camera"
+bytes = 6403129
+sha256 = "9fba7097bd0e7ad471661511b8dab6be882e89cf6215ac29fa3421bbb7ea1283"
+source = "`exif-samples`, by the design document"
+license = "unverified"
+
+[[file]]
+name = "foto-kamera/Canon_EOS_70D.jpg"
+class = "photo-camera"
+bytes = 6642678
+sha256 = "13b1dba2cd0803d6b063c1232be3581d55582e75af45f79f07b542e92d2e2b08"
+source = "`exif-samples`, by the design document"
+license = "unverified"
+
+[[file]]
+name = "foto-kamera/Canon_PowerShot_S95.jpg"
+class = "photo-camera"
+bytes = 4333873
+sha256 = "afc395f6c7cfd1ef9b0f52f0f5914f8e2b19ea1b3bb37c7ae8e605ad4a357a5e"
+source = "`exif-samples`, by the design document"
+license = "unverified"
+
+[[file]]
+name = "foto-kamera/Google_Pixel_2.jpg"
+class = "photo-camera"
+bytes = 4360452
+sha256 = "624dd02ad1550f2b504945ab0f85bbcfe4ab0a0778bb9a3ad3f1a6d636429370"
+source = "`exif-samples`, by the design document"
+license = "unverified"
+
+[[file]]
+name = "foto-kamera/LG_G3.jpg"
+class = "photo-camera"
+bytes = 5618721
+sha256 = "212955ad3f18f584cef2a5e6a4e40b9407058ca617e8554cd5e25bf813534eea"
+source = "`exif-samples`, by the design document"
+license = "unverified"
+
+[[file]]
+name = "foto-kamera/Nexus_4.jpg"
+class = "photo-camera"
+bytes = 2822493
+sha256 = "9d346d96715e81a066bfef54185ec08022321229b657ff6f7c3ca072ab2687fb"
+source = "`exif-samples`, by the design document"
+license = "unverified"
+
+[[file]]
+name = "foto-kamera/Nikon_Coolpix_P7000.jpg"
+class = "photo-camera"
+bytes = 4234401
+sha256 = "f1334c457666c3c3b507643c7170b2cde737b21f7428e27fdb0872bc0a7f2abf"
+source = "`exif-samples`, by the design document"
+license = "unverified"
+
+[[file]]
+name = "foto-kamera/Nikon_D7000.jpg"
+class = "photo-camera"
+bytes = 8153572
+sha256 = "1cf138413acebf7bba41828f7c5fe31522980b0ac0df0cd9793f4d6301b8dc5b"
+source = "`exif-samples`, by the design document"
+license = "unverified"
+
+[[file]]
+name = "foto-kamera/Nikon_D750.jpg"
+class = "photo-camera"
+bytes = 12061456
+sha256 = "e2a777690a935ec3e1a26604848870e7e531e45f27d3713c776ccb2f2867f404"
+source = "`exif-samples`, by the design document"
+license = "unverified"
+
+[[file]]
+name = "foto-internet/aero1.jpg"
+class = "photo-web"
+bytes = 59918
+sha256 = "d9a69191f6e3642ea361bc3c62e677b2f40fe6534b78da540f4155e0734b59ef"
+source = "opencv/opencv"
+license = "Apache-2.0"
+repository = "https://github.com/opencv/opencv"
+commit = "16f4c7aef1524cb38dd9cfea8b82167116d648d0"
+path = "samples/data/aero1.jpg"
+
+[[file]]
+name = "foto-internet/baboon.jpg"
+class = "photo-web"
+bytes = 179920
+sha256 = "1a1dd18d78eec44420af3b0b7f08ee3d41c982916cae3ce203d7ff35d754cc0f"
+source = "opencv/opencv"
+license = "Apache-2.0"
+repository = "https://github.com/opencv/opencv"
+commit = "16f4c7aef1524cb38dd9cfea8b82167116d648d0"
+path = "samples/data/baboon.jpg"
+
+[[file]]
+name = "foto-internet/building.jpg"
+class = "photo-web"
+bytes = 79718
+sha256 = "742a1baad62ac82e91e718e77eedf7e85c2eddc4badfb8c87c6cbc86c45a8b07"
+source = "opencv/opencv"
+license = "Apache-2.0"
+repository = "https://github.com/opencv/opencv"
+commit = "16f4c7aef1524cb38dd9cfea8b82167116d648d0"
+path = "modules/imgproc/doc/pics/building.jpg"
+
+[[file]]
+name = "foto-internet/fruits.jpg"
+class = "photo-web"
+bytes = 82429
+sha256 = "9c031d80a1c52da5eca790db896baffec6a7e52bf786cdb7bbfca5c7f880e6a1"
+source = "opencv/opencv"
+license = "Apache-2.0"
+repository = "https://github.com/opencv/opencv"
+commit = "16f4c7aef1524cb38dd9cfea8b82167116d648d0"
+path = "samples/data/fruits.jpg"
+
+[[file]]
+name = "foto-internet/home.jpg"
+class = "photo-web"
+bytes = 32197
+sha256 = "23b8cf46a1965d0ec33459b875aed43187802834db49e0daa9fa2cc842e9d8d2"
+source = "opencv/opencv"
+license = "Apache-2.0"
+repository = "https://github.com/opencv/opencv"
+commit = "16f4c7aef1524cb38dd9cfea8b82167116d648d0"
+path = "samples/data/home.jpg"
+
+[[file]]
+name = "foto-internet/hubble_deep_field.jpg"
+class = "photo-web"
+bytes = 527940
+sha256 = "3a19c5dd8a927a9334bb1229a6d63711b1c0c767fb27e2286e7c84a3e2c2f5f4"
+source = "scikit-image/scikit-image"
+license = "BSD-3-Clause (each picture: see skimage data README)"
+repository = "https://github.com/scikit-image/scikit-image"
+commit = "e880b51bfb60ce339cb3931851cd035d15133519"
+path = "src/_skimage2/data/hubble_deep_field.jpg"
+
+[[file]]
+name = "foto-internet/left01.jpg"
+class = "photo-web"
+bytes = 27908
+sha256 = "9621899098adffa1440c8264606bb7be535ccfd9ad126ae8e0bd9b0c5a5b8676"
+source = "opencv/opencv"
+license = "Apache-2.0"
+repository = "https://github.com/opencv/opencv"
+commit = "16f4c7aef1524cb38dd9cfea8b82167116d648d0"
+path = "modules/java/test/common_test/res/drawable/chessboard.jpg"
+
+[[file]]
+name = "foto-internet/mes.jpg"
+class = "photo-web"
+bytes = 72937
+sha256 = "1d570e49654e84c7a943918537bd9e5e1ef82920152e147c834006e235be97c9"
+source = "opencv/opencv"
+license = "Apache-2.0"
+repository = "https://github.com/opencv/opencv"
+commit = "16f4c7aef1524cb38dd9cfea8b82167116d648d0"
+path = "samples/data/messi5.jpg"
+
+[[file]]
+name = "foto-internet/retina.jpg"
+class = "photo-web"
+bytes = 269564
+sha256 = "38a07f36f27f095e818aea7b96d34202c05176d30253c66733f2e00379e9e0e6"
+source = "scikit-image/scikit-image"
+license = "BSD-3-Clause (each picture: see skimage data README)"
+repository = "https://github.com/scikit-image/scikit-image"
+commit = "e880b51bfb60ce339cb3931851cd035d15133519"
+path = "src/_skimage2/data/retina.jpg"
+
+[[file]]
+name = "foto-internet/rocket.jpg"
+class = "photo-web"
+bytes = 112525
+sha256 = "c2dd0de7c538df8d111e479619b129464d0269d0ae5fd18ca91d33a7fdfea95c"
+source = "scikit-image/scikit-image"
+license = "BSD-3-Clause (each picture: see skimage data README)"
+repository = "https://github.com/scikit-image/scikit-image"
+commit = "e880b51bfb60ce339cb3931851cd035d15133519"
+path = "src/_skimage2/data/rocket.jpg"
+
+[[file]]
+name = "resim/astronaut.png"
+class = "picture-png"
+bytes = 791555
+sha256 = "88431cd9653ccd539741b555fb0a46b61558b301d4110412b5bc28b5e3ea6cb5"
+source = "scikit-image/scikit-image"
+license = "BSD-3-Clause (each picture: see skimage data README)"
+repository = "https://github.com/scikit-image/scikit-image"
+commit = "e880b51bfb60ce339cb3931851cd035d15133519"
+path = "src/_skimage2/data/astronaut.png"
+
+[[file]]
+name = "resim/chelsea.png"
+class = "picture-png"
+bytes = 240512
+sha256 = "596aa1e7cb875eb79f437e310381d26b338a81c2da23439704a73c4651e8c4bb"
+source = "scikit-image/scikit-image"
+license = "BSD-3-Clause (each picture: see skimage data README)"
+repository = "https://github.com/scikit-image/scikit-image"
+commit = "e880b51bfb60ce339cb3931851cd035d15133519"
+path = "src/_skimage2/data/chelsea.png"
+
+[[file]]
+name = "resim/coffee.png"
+class = "picture-png"
+bytes = 466706
+sha256 = "cc02f8ca188b167c775a7101b5d767d1e71792cf762c33d6fa15a4599b5a8de7"
+source = "scikit-image/scikit-image"
+license = "BSD-3-Clause (each picture: see skimage data README)"
+repository = "https://github.com/scikit-image/scikit-image"
+commit = "e880b51bfb60ce339cb3931851cd035d15133519"
+path = "src/_skimage2/data/coffee.png"
+
+[[file]]
+name = "resim/ihc.png"
+class = "picture-png"
+bytes = 477916
+sha256 = "f8dd1aa387ddd1f49d8ad13b50921b237df8e9b262606d258770687b0ef93cef"
+source = "scikit-image/scikit-image"
+license = "BSD-3-Clause (each picture: see skimage data README)"
+repository = "https://github.com/scikit-image/scikit-image"
+commit = "e880b51bfb60ce339cb3931851cd035d15133519"
+path = "src/_skimage2/data/ihc.png"
+
+[[file]]
+name = "resim/kodim03.png"
+class = "picture-png"
+bytes = 502888
+sha256 = "e25ca1ff2f0c0cb5fdfd5f9b0a0bb21ac4c3de3c84a67f35b09a85d3306249db"
+source = "the Kodak PhotoCD set, picture 3"
+license = "unverified"
+
+[[file]]
+name = "resim/logo.png"
+class = "picture-png"
+bytes = 179723
+sha256 = "f2c57fe8af089f08b5ba523d95573c26e62904ac5967f4c8851b27d033690168"
+source = "scikit-image/scikit-image"
+license = "BSD-3-Clause (each picture: see skimage data README)"
+repository = "https://github.com/scikit-image/scikit-image"
+commit = "e880b51bfb60ce339cb3931851cd035d15133519"
+path = "src/_skimage2/data/logo.png"
+
+[[file]]
+name = "resim/motorcycle_left.png"
+class = "picture-png"
+bytes = 644701
+sha256 = "db18e9c4157617403c3537a6ba355dfeafe9a7eabb6b9b94cb33f6525dd49179"
+source = "scikit-image/scikit-image"
+license = "BSD-3-Clause (each picture: see skimage data README)"
+repository = "https://github.com/scikit-image/scikit-image"
+commit = "e880b51bfb60ce339cb3931851cd035d15133519"
+path = "src/_skimage2/data/motorcycle_left.png"
+
+[[file]]
+name = "resim/page.png"
+class = "picture-png"
+bytes = 47679
+sha256 = "341a6f0a61557662b02734a9b6e56ec33a915b2c41886b97509dedf2a43b47a3"
+source = "scikit-image/scikit-image"
+license = "BSD-3-Clause (each picture: see skimage data README)"
+repository = "https://github.com/scikit-image/scikit-image"
+commit = "e880b51bfb60ce339cb3931851cd035d15133519"
+path = "src/_skimage2/data/page.png"
+
+[[file]]
+name = "resim/text.png"
+class = "picture-png"
+bytes = 42704
+sha256 = "bd84aa3a6e3c9887850d45d606c96b2e59433fbef50338570b63c319e668e6d1"
+source = "scikit-image/scikit-image"
+license = "BSD-3-Clause (each picture: see skimage data README)"
+repository = "https://github.com/scikit-image/scikit-image"
+commit = "e880b51bfb60ce339cb3931851cd035d15133519"
+path = "src/_skimage2/data/text.png"
+
+[[file]]
+name = "metin/Android.log"
+class = "log"
+bytes = 279076
+sha256 = "47641549915e662ff590291df266a45f635eedca7c5f1b41a4fa853fe5d2f409"
+source = "logpai/loghub"
+license = "free for research and academic work, with a reference to Loghub"
+repository = "https://github.com/logpai/loghub"
+commit = "dd61d0952749ee7963bde24220d1be5ede023033"
+path = "Android/Android_2k.log"
+
+[[file]]
+name = "metin/Apache.log"
+class = "log"
+bytes = 171239
+sha256 = "c7efa3eb686e3a96bd2f8f4457b2a7887e9cf2f3649327f1b4e87af841363ce8"
+source = "logpai/loghub"
+license = "free for research and academic work, with a reference to Loghub"
+repository = "https://github.com/logpai/loghub"
+commit = "dd61d0952749ee7963bde24220d1be5ede023033"
+path = "Apache/Apache_2k.log"
+
+[[file]]
+name = "metin/BGL.log"
+class = "log"
+bytes = 317150
+sha256 = "2a819ea540909db682005c9cf948387a40729b5c2e9f19d430e29ce704825496"
+source = "logpai/loghub"
+license = "free for research and academic work, with a reference to Loghub"
+repository = "https://github.com/logpai/loghub"
+commit = "dd61d0952749ee7963bde24220d1be5ede023033"
+path = "BGL/BGL_2k.log"
+
+[[file]]
+name = "metin/BUD.md"
+class = "text"
+bytes = 97079
+sha256 = "33b46e70f891fbf8677740bc663d6732cd7ed7b980664abe20092a0969185917"
+source = "this repository, docs/BUD.md at an earlier commit"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+
+[[file]]
+name = "metin/HDFS.log"
+class = "log"
+bytes = 287848
+sha256 = "7c967000980c086ed55fa6544ba4f05fe66d44622795e890c68caf8bbb635035"
+source = "logpai/loghub"
+license = "free for research and academic work, with a reference to Loghub"
+repository = "https://github.com/logpai/loghub"
+commit = "dd61d0952749ee7963bde24220d1be5ede023033"
+path = "HDFS/HDFS_2k.log"
+
+[[file]]
+name = "metin/HPC.log"
+class = "log"
+bytes = 151178
+sha256 = "826e5957b461e65780a8bda5c186c2fcf90fd6c1863721ef9c1ccfa9ada86f88"
+source = "logpai/loghub"
+license = "free for research and academic work, with a reference to Loghub"
+repository = "https://github.com/logpai/loghub"
+commit = "dd61d0952749ee7963bde24220d1be5ede023033"
+path = "HPC/HPC_2k.log"
+
+[[file]]
+name = "metin/Hadoop.log"
+class = "log"
+bytes = 384948
+sha256 = "9ecaeb807d50d5fb5a20982ea66f1c8d32545259a51ce7456c1ab78db0509732"
+source = "logpai/loghub"
+license = "free for research and academic work, with a reference to Loghub"
+repository = "https://github.com/logpai/loghub"
+commit = "dd61d0952749ee7963bde24220d1be5ede023033"
+path = "Hadoop/Hadoop_2k.log"
+
+[[file]]
+name = "metin/HealthApp.log"
+class = "log"
+bytes = 187456
+sha256 = "95ec36322f5db1e6faaab764c568b67023d7d6733793106289dbf30516fc13ee"
+source = "logpai/loghub"
+license = "free for research and academic work, with a reference to Loghub"
+repository = "https://github.com/logpai/loghub"
+commit = "dd61d0952749ee7963bde24220d1be5ede023033"
+path = "HealthApp/HealthApp_2k.log"
+
+[[file]]
+name = "metin/Linux.log"
+class = "log"
+bytes = 216485
+sha256 = "b3e20bc1afe732ab1bf3ed1de4bf9c809e4194e02f7dea911d918e5342e8e173"
+source = "logpai/loghub"
+license = "free for research and academic work, with a reference to Loghub"
+repository = "https://github.com/logpai/loghub"
+commit = "dd61d0952749ee7963bde24220d1be5ede023033"
+path = "Linux/Linux_2k.log"
+
+[[file]]
+name = "metin/Mac.log"
+class = "log"
+bytes = 319414
+sha256 = "d9ea495488728d8c989dc942fca3324a3cc7b19b0a6f409a5fd568ad547fd931"
+source = "logpai/loghub"
+license = "free for research and academic work, with a reference to Loghub"
+repository = "https://github.com/logpai/loghub"
+commit = "dd61d0952749ee7963bde24220d1be5ede023033"
+path = "Mac/Mac_2k.log"
+
+[[file]]
+name = "metin/OpenSSH.log"
+class = "log"
+bytes = 225216
+sha256 = "1e4912727fa88245113d41b16a0cd25ceadba7f931e1c406542885b91254264f"
+source = "logpai/loghub"
+license = "free for research and academic work, with a reference to Loghub"
+repository = "https://github.com/logpai/loghub"
+commit = "dd61d0952749ee7963bde24220d1be5ede023033"
+path = "OpenSSH/OpenSSH_2k.log"
+
+[[file]]
+name = "metin/OpenStack.log"
+class = "log"
+bytes = 595119
+sha256 = "025a1bc64ff5b2ef4a4bda6c4ad5c5c5f18478b71cd1ad2b0676e01625629f2f"
+source = "logpai/loghub"
+license = "free for research and academic work, with a reference to Loghub"
+repository = "https://github.com/logpai/loghub"
+commit = "dd61d0952749ee7963bde24220d1be5ede023033"
+path = "OpenStack/OpenStack_2k.log"
+
+[[file]]
+name = "metin/Proxifier.log"
+class = "log"
+bytes = 236962
+sha256 = "94b6a9d98d76e7ad7841ed10caa463cd4e638a229b92a220a2bf1707552adbb9"
+source = "logpai/loghub"
+license = "free for research and academic work, with a reference to Loghub"
+repository = "https://github.com/logpai/loghub"
+commit = "dd61d0952749ee7963bde24220d1be5ede023033"
+path = "Proxifier/Proxifier_2k.log"
+
+[[file]]
+name = "metin/Spark.log"
+class = "log"
+bytes = 196268
+sha256 = "2e8b9a37fc5c238253e0b8e18a8bd5e489671def91767ae1192d28c8e1f95901"
+source = "logpai/loghub"
+license = "free for research and academic work, with a reference to Loghub"
+repository = "https://github.com/logpai/loghub"
+commit = "dd61d0952749ee7963bde24220d1be5ede023033"
+path = "Spark/Spark_2k.log"
+
+[[file]]
+name = "metin/Thunderbird.log"
+class = "log"
+bytes = 325192
+sha256 = "903bbfa61c34d4803e4adcb0d726ff2eeb9a2e11971243269a2035fa6c3bbeb0"
+source = "logpai/loghub"
+license = "free for research and academic work, with a reference to Loghub"
+repository = "https://github.com/logpai/loghub"
+commit = "dd61d0952749ee7963bde24220d1be5ede023033"
+path = "Thunderbird/Thunderbird_2k.log"
+
+[[file]]
+name = "metin/Windows.log"
+class = "log"
+bytes = 285433
+sha256 = "372fb809464a6d6016e599e9272d7cf1e8b644f25c90c7f76f19c936362456d0"
+source = "logpai/loghub"
+license = "free for research and academic work, with a reference to Loghub"
+repository = "https://github.com/logpai/loghub"
+commit = "dd61d0952749ee7963bde24220d1be5ede023033"
+path = "Windows/Windows_2k.log"
+
+[[file]]
+name = "metin/Zookeeper.log"
+class = "log"
+bytes = 279891
+sha256 = "e40e0af5ef9eb6e4097200f260b9d1f626b3676f861a432e87977242e75543d8"
+source = "logpai/loghub"
+license = "free for research and academic work, with a reference to Loghub"
+repository = "https://github.com/logpai/loghub"
+commit = "dd61d0952749ee7963bde24220d1be5ede023033"
+path = "Zookeeper/Zookeeper_2k.log"
+
+[[file]]
+name = "metin/birdstrikes.csv"
+class = "table-csv"
+bytes = 1223329
+sha256 = "45777edf69984b37599e73dbfb34dbc976055243547407214261a4fcb9466462"
+source = "vega/vega-datasets"
+license = "per dataset: see datapackage.md"
+repository = "https://github.com/vega/vega-datasets"
+commit = "26a83be04c055de257b9807d189a8ee409a14935"
+path = "data/birdstrikes.csv"
+
+[[file]]
+name = "metin/movies.json"
+class = "json"
+bytes = 1399981
+sha256 = "e63c499759e3b07b49563e036f55290f87feb56def8703ec049ca305ab1523d3"
+source = "vega/vega-datasets"
+license = "per dataset: see datapackage.md"
+repository = "https://github.com/vega/vega-datasets"
+commit = "26a83be04c055de257b9807d189a8ee409a14935"
+path = "data/movies.json"
+
+[[file]]
+name = "metin/registry.rs"
+class = "code"
+bytes = 427837
+sha256 = "d6dd26d36bcdb628768276d93c6504f5e0e6b3bdc8e8640ce1e62c6c08917eaf"
+source = "this repository, src/bud/registry.rs at an earlier commit"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+
+[[file]]
+name = "hevc/and_dolbyVision-hdr.MOV"
+class = "film-hevc"
+bytes = 64565
+sha256 = "c96e24bdfa7f3e0ef9b73b0b891805100119b9fa129e4cf10375af90846de534"
+source = "androidx/media"
+license = "Apache-2.0"
+repository = "https://github.com/androidx/media"
+commit = "c2ad13e8f34b72c4b4bf63bfa0af811e0f129e14"
+path = "libraries/test_data/src/test/assets/media/mp4/dolbyVision-hdr.MOV"
+
+[[file]]
+name = "hevc/and_hdr10-720p.mp4"
+class = "film-hevc"
+bytes = 8080944
+sha256 = "84e9bae9ae5224fc208feea5264a5700469c6e13d62dba2a4daf3910578db78d"
+source = "androidx/media"
+license = "Apache-2.0"
+repository = "https://github.com/androidx/media"
+commit = "c2ad13e8f34b72c4b4bf63bfa0af811e0f129e14"
+path = "libraries/test_data/src/test/assets/media/mp4/hdr10-720p.mp4"
+
+[[file]]
+name = "hevc/and_hlg-1080p.mp4"
+class = "film-hevc"
+bytes = 13183993
+sha256 = "67f25ba9dcb7c2935193ab995125367a4e25b0d668904291e2133a69cf2ca310"
+source = "androidx/media"
+license = "Apache-2.0"
+repository = "https://github.com/androidx/media"
+commit = "c2ad13e8f34b72c4b4bf63bfa0af811e0f129e14"
+path = "libraries/test_data/src/test/assets/media/mp4/hlg-1080p.mp4"
+
+[[file]]
+name = "hevc/and_hlg10-color-test.mp4"
+class = "film-hevc"
+bytes = 341381
+sha256 = "0c8122c8d6ff3ee2ca2df86ae94f10152a16615270645d759af3dbc52c10608d"
+source = "androidx/media"
+license = "Apache-2.0"
+repository = "https://github.com/androidx/media"
+commit = "c2ad13e8f34b72c4b4bf63bfa0af811e0f129e14"
+path = "libraries/test_data/src/test/assets/media/mp4/hlg10-color-test.mp4"
+
+[[file]]
+name = "hevc/heif_example.heic"
+class = "photo-heic"
+bytes = 718114
+sha256 = "7f8b363e4936c0666a25f64f3a92fda10bd8e5453be4592530b65a55dd98f3f2"
+source = "strukturag/libheif"
+license = "LGPL-3.0-or-later"
+repository = "https://github.com/strukturag/libheif"
+commit = "12a259a5882dd99d45ec5fc77e296a3b620d1e2e"
+path = "examples/example.heic"
+
+[[file]]
+name = "heic/tigran_1.heic"
+class = "photo-heic"
+bytes = 2994394
+sha256 = "335699d7ba7b4b4581aed0d995aefa57ef1e6771b66595719768cd313fa2430c"
+source = "tigranbs/test-heic-images"
+license = "not stated by the repository"
+repository = "https://github.com/tigranbs/test-heic-images"
+commit = "bc08e3edd433d4375039f95b5840fe71a691e041"
+path = "image1.heic"
+
+[[file]]
+name = "heic/tigran_2.heic"
+class = "photo-heic"
+bytes = 2540019
+sha256 = "3ca296eaa15c4dd912a6e0dd76ce3bc9cbe80a61e570043b00ecfaba4d70d6a6"
+source = "tigranbs/test-heic-images"
+license = "not stated by the repository"
+repository = "https://github.com/tigranbs/test-heic-images"
+commit = "bc08e3edd433d4375039f95b5840fe71a691e041"
+path = "image2.heic"
+
+[[file]]
+name = "heic/tigran_3.heic"
+class = "photo-heic"
+bytes = 1148790
+sha256 = "85b3098fb5b0f364958c0e18a5ec13ddde5369826db936021dfa909a3a85b46a"
+source = "tigranbs/test-heic-images"
+license = "not stated by the repository"
+repository = "https://github.com/tigranbs/test-heic-images"
+commit = "bc08e3edd433d4375039f95b5840fe71a691e041"
+path = "image3.heic"
+
+[[file]]
+name = "heic/tigran_4.heic"
+class = "photo-heic"
+bytes = 41465
+sha256 = "676b0a76dcaa7fe9ffc41110b7791bef6cf0bfdb32455b03e149b0f8bfdb0856"
+source = "tigranbs/test-heic-images"
+license = "not stated by the repository"
+repository = "https://github.com/tigranbs/test-heic-images"
+commit = "bc08e3edd433d4375039f95b5840fe71a691e041"
+path = "image4.heic"

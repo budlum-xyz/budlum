@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Hard block-wide BGU ceiling.
-pub const BLOCK_BGU_LIMIT: u64 = 60_000_000;
+pub(crate) const BLOCK_BGU_LIMIT: u64 = 60_000_000;
 
 const _: () = assert!(
     MAX_BLOCK_CONTRACT_GAS <= BLOCK_BGU_LIMIT,
@@ -29,24 +29,24 @@ const _: () = assert!(
 );
 
 /// Target block utilization (50% of `BLOCK_BGU_LIMIT`).
-pub const TARGET_BLOCK_BGU: u64 = BLOCK_BGU_LIMIT / 2;
+const TARGET_BLOCK_BGU: u64 = BLOCK_BGU_LIMIT / 2;
 /// Maximum EIP-1559 base-fee step denominator (`1/8` = 12.5%).
-pub const BASE_FEE_MAX_CHANGE_DENOM: u128 = 8;
+pub(crate) const BASE_FEE_MAX_CHANGE_DENOM: u128 = 8;
 /// Genesis floor for UEL base fee: 1,000,000 attoBUD/BGU (`10^-6` atom/BGU).
 pub const MIN_UEL_BASE_FEE_ATTOS: u128 = 1_000_000;
 
 /// Soft per-environment BGU limits within a single block.
-pub const EVM_SOFT_BGU_LIMIT: u64 = 30_000_000;
-pub const WASM_SOFT_BGU_LIMIT: u64 = 24_000_000;
-pub const SVM_SOFT_BGU_LIMIT: u64 = 24_000_000;
-pub const MOVE_SOFT_BGU_LIMIT: u64 = 24_000_000;
+pub(crate) const EVM_SOFT_BGU_LIMIT: u64 = 30_000_000;
+pub(crate) const WASM_SOFT_BGU_LIMIT: u64 = 24_000_000;
+pub(crate) const SVM_SOFT_BGU_LIMIT: u64 = 24_000_000;
+pub(crate) const MOVE_SOFT_BGU_LIMIT: u64 = 24_000_000;
 
 /// Initial native-unit to BGU conversion factor for Move (`1 unit = 100 BGU`).
-pub const MOVE_GAS_TO_BGU: u64 = 100;
+const MOVE_GAS_TO_BGU: u64 = 100;
 
 /// Returns the soft per-block BGU limit for environment `ee`.
 #[must_use]
-pub const fn soft_limit_for_ee(ee: EeId) -> Option<u64> {
+pub(crate) const fn soft_limit_for_ee(ee: EeId) -> Option<u64> {
     match ee {
         EeId::EVM => Some(EVM_SOFT_BGU_LIMIT),
         EeId::WASM
@@ -217,6 +217,31 @@ pub struct UelFeeSettlement {
     pub proposer_tip_attos: u128,
 }
 
+/// The `(base, tip)` attoBUD that `gas_used_bgu` costs at `base_fee_attos` under the
+/// transaction's caps. The payer owes their sum.
+///
+/// # Errors
+///
+/// Returns an error when the fee cap is below the base fee or a product overflows.
+pub(crate) fn uel_fee_charge_attos(
+    gas_used_bgu: u64,
+    base_fee_attos: u128,
+    max_fee_per_bgu_attos: u128,
+    max_priority_fee_per_bgu_attos: u128,
+) -> Result<(u128, u128), String> {
+    let base = base_fee_attos.max(MIN_UEL_BASE_FEE_ATTOS);
+    let tip =
+        effective_priority_fee_attos(base, max_fee_per_bgu_attos, max_priority_fee_per_bgu_attos)?;
+    let gas = u128::from(gas_used_bgu);
+    let base_total = gas
+        .checked_mul(base)
+        .ok_or_else(|| String::from("UEL base fee overflow"))?;
+    let tip_total = gas
+        .checked_mul(tip)
+        .ok_or_else(|| String::from("UEL priority fee overflow"))?;
+    Ok((base_total, tip_total))
+}
+
 /// Settles `gas_used_bgu` for `payer` against `state`:
 /// - Base fee (`gas_used * base_fee`): 10% burned, 90% to `reward_pool_account()`.
 /// - Priority fee (`gas_used * effective_tip`): 100% to `proposer`.
@@ -237,16 +262,12 @@ pub fn settle_uel_fee_attos(
     max_fee_per_bgu_attos: u128,
     max_priority_fee_per_bgu_attos: u128,
 ) -> Result<UelFeeSettlement, String> {
-    let base = base_fee_attos.max(MIN_UEL_BASE_FEE_ATTOS);
-    let tip =
-        effective_priority_fee_attos(base, max_fee_per_bgu_attos, max_priority_fee_per_bgu_attos)?;
-    let gas = u128::from(gas_used_bgu);
-    let base_total = gas
-        .checked_mul(base)
-        .ok_or_else(|| String::from("UEL base fee overflow"))?;
-    let tip_total = gas
-        .checked_mul(tip)
-        .ok_or_else(|| String::from("UEL priority fee overflow"))?;
+    let (base_total, tip_total) = uel_fee_charge_attos(
+        gas_used_bgu,
+        base_fee_attos,
+        max_fee_per_bgu_attos,
+        max_priority_fee_per_bgu_attos,
+    )?;
     let total_charge = base_total
         .checked_add(tip_total)
         .ok_or_else(|| String::from("UEL total fee overflow"))?;

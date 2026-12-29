@@ -26,9 +26,9 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
 /// Process-level address-space ceiling for EE workers: 4 GiB.
-pub const WORKER_RLIMIT_AS_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub(crate) const WORKER_RLIMIT_AS_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// `WORKER_RLIMIT_AS_BYTES` expressed in KiB for POSIX `ulimit -v`.
-pub const WORKER_RLIMIT_AS_KIB: u64 = WORKER_RLIMIT_AS_BYTES / 1024;
+const WORKER_RLIMIT_AS_KIB: u64 = WORKER_RLIMIT_AS_BYTES / 1024;
 /// Maximum block-level retries on non-deterministic worker death.
 pub const MAX_BLOCK_WORKER_RETRIES: usize = 3;
 
@@ -359,7 +359,6 @@ impl WorkerEndpoint {
 pub struct WorkerSupervisor {
     workers: BTreeMap<u8, WorkerEndpoint>,
     fault_counts: BTreeMap<u8, u64>,
-    halt_alarm: Option<String>,
 }
 
 impl WorkerSupervisor {
@@ -444,18 +443,5 @@ impl WorkerSupervisor {
     #[must_use]
     pub fn engine_class(&self, ee: EeId) -> Option<EngineClass> {
         self.workers.get(&ee.0).map(WorkerEndpoint::engine_class)
-    }
-
-    /// Records a critical node halt alarm after 3 failed worker retries.
-    pub fn raise_halt_alarm(&mut self, reason: String) {
-        self.halt_alarm = Some(reason);
-    }
-
-    /// Returns the active halt alarm if the supervisor halted the node.
-    ///
-    /// exposed for: operator halt inspection.
-    #[must_use]
-    pub fn halt_alarm(&self) -> Option<&str> {
-        self.halt_alarm.as_deref()
     }
 }

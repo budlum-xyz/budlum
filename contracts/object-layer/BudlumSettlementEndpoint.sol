@@ -140,7 +140,7 @@ contract BudlumSettlementEndpoint {
     }
 
     /// Opens later: needs an opening of the object-layer root of
-    /// an accepted global header (V9).
+    /// an accepted global header (V12).
     function release(bytes calldata) external pure {
         revert NotOpen("departure proof");
     }

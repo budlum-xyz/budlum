@@ -36,7 +36,7 @@ fn fresh_chain() -> Blockchain {
 /// the domain must have explicitly allowed that program. The allowlist
 /// is born empty, so registration alone is not enough.
 fn register_domain_allowing(bc: &mut Blockchain, id: u32, program: &[u64]) {
-    let mut domain = crate::domain::plugin::default_domain(
+    let mut domain = crate::domain::default_domain(
         id,
         crate::domain::ConsensusKind::Zk,
         45262 + u64::from(id),
@@ -115,6 +115,9 @@ fn submission(
         proof: proof.clone(),
         public_inputs: pi.clone(),
         program: program.to_vec(),
+        parent_state: Vec::new(),
+        state: Vec::new(),
+        proof_parts: Vec::new(),
     }
 }
 
@@ -152,7 +155,10 @@ fn registered_prover_valid_proof_is_fee_only_without_mint() {
     // Fund + register as prover.
     bc.state.add_balance(&prover, 5_000);
     bc.state.bond_prover(&prover, 2_000).unwrap();
-    assert!(bc.state.registry.is_active_prover(&prover));
+    assert!(bc
+        .state
+        .registry
+        .is_active(&prover, crate::registry::role::roles::PROVER));
 
     let fee = bc.state.registry.params().proof_submission_fee;
     let before = bc.state.get_balance(&prover);
@@ -401,6 +407,8 @@ fn conflicting_claim_same_domain_height_rejected() {
             final_state_root: conflicting_root,
             prover: addr(0x08),
             rewarded: false,
+            accepted_at: 0,
+            state: Vec::new(),
         })
         .expect("seed claim fits the registry");
     assert_eq!(bc.state.settlement.proof_claims.len(), 1);
@@ -587,7 +595,7 @@ fn a_domain_with_an_empty_allowlist_accepts_no_proof() {
     let mut bc = fresh_chain();
     let (proof, pi, program) = real_proof();
 
-    let domain = crate::domain::plugin::default_domain(
+    let domain = crate::domain::default_domain(
         2,
         crate::domain::ConsensusKind::Zk,
         45264,
@@ -716,7 +724,7 @@ fn gas_used_above_the_declared_limit_is_refused() {
     bc.state.add_balance(&sender, fee * 4);
     let before = bc.state.get_balance(&sender);
 
-    let mut overspent = pi.clone();
+    let mut overspent = pi;
     overspent.gas_limit = 1_000;
     overspent.gas_used = 1_001;
 
@@ -751,7 +759,7 @@ fn a_final_root_that_is_not_the_proven_write_digest_is_refused() {
         "the producer must set the two equal, or this test measures the producer"
     );
 
-    let mut forged = pi.clone();
+    let mut forged = pi;
     forged.final_state_root[0] ^= 0xFF;
 
     let err = bc
@@ -785,7 +793,7 @@ fn a_final_root_that_is_not_the_proven_write_digest_is_refused() {
 /// Spending exactly at the ceiling is accepted: the bound was not exceeded.
 ///
 /// Writing `>=` instead of `>` would refuse an honest program that spends exactly what it
-/// reddederdi.
+/// declared.
 #[test]
 fn spending_exactly_the_declared_limit_is_allowed() {
     let mut bc = fresh_chain();
@@ -819,7 +827,7 @@ fn spending_exactly_the_declared_limit_is_allowed() {
     }
 
     // One unit over the ceiling trips the same gate, so the boundary is `>`.
-    let mut over = pi.clone();
+    let mut over = pi;
     over.gas_limit = 5_000;
     over.gas_used = 5_001;
     let err = bc
@@ -831,11 +839,47 @@ fn spending_exactly_the_declared_limit_is_allowed() {
     );
 }
 
+/// A chained transition binds its parent root through its events: one `Log`
+/// per limb of the root it read. A proof chained from any other root carries
+/// another event digest and is refused as an unanchored advance.
+#[test]
+fn zk_chained_transition_from_another_root_is_refused() {
+    let (chained_prog, chained_hash) = crate::prover::build_chained_zk_transition_program();
+    let mut domain = crate::domain::default_domain(
+        11,
+        crate::domain::ConsensusKind::Zk,
+        45262 + 11,
+        "zk-proof-verification",
+        0,
+    );
+    domain.genesis_state_root = [0x42; 32];
+    domain.zk_program_allowlist.push(chained_hash);
+    let mut bc = fresh_chain();
+    bc.state.settlement.domains.register(domain).unwrap();
+    let prover = addr(0x33);
+    let fee = bc.state.registry.params().proof_submission_fee;
+    bc.state.add_balance(&prover, fee * 4);
+
+    let (proof, pi) =
+        crate::prover::prove_chained_zk_transition(&chained_prog, &[0x43; 32], 1, bc.chain_id)
+            .expect("prove a chained transition from another root");
+    let err = bc
+        .submit_zk_proof(submission(prover, 11, 1, &proof, &pi, &chained_prog))
+        .expect_err("a transition chained from another root must be refused");
+    assert!(err.contains("starts from"), "{err}");
+
+    let (proof, pi) =
+        crate::prover::prove_chained_zk_transition(&chained_prog, &[0x42; 32], 1, bc.chain_id)
+            .expect("prove a chained transition from the genesis root");
+    bc.submit_zk_proof(submission(prover, 11, 1, &proof, &pi, &chained_prog))
+        .expect("the transition chained from the genesis root advances the domain");
+}
+
 #[test]
 fn zk_domain_first_claim_must_match_genesis_state_root_and_reject_unanchored_advance() {
     let mut bc = fresh_chain();
     let (proof, pi, program) = real_proof();
-    let mut domain = crate::domain::plugin::default_domain(
+    let mut domain = crate::domain::default_domain(
         9,
         crate::domain::ConsensusKind::Zk,
         45262 + 9,
@@ -942,7 +986,7 @@ fn zk_domain_first_claim_must_match_genesis_state_root_and_reject_unanchored_adv
     assert!(re_advance.is_ok(), "{re_advance:?}");
 
     // Non-zero genesis_state_root remains restartable after resetting to height 0.
-    let mut nonzero = crate::domain::plugin::default_domain(
+    let mut nonzero = crate::domain::default_domain(
         11,
         crate::domain::ConsensusKind::Zk,
         45262 + 11,
@@ -966,8 +1010,23 @@ fn zk_domain_first_claim_must_match_genesis_state_root_and_reject_unanchored_adv
     );
 }
 
+/// A claim that stood before the task was assigned buys nothing: the creator
+/// gets the reward back. One that a copy of the prover's proof brought in
+/// ahead of the prover is what the task waited for, and the prover is paid:
+/// else a creator reads the proof off the network and keeps the reward.
 #[test]
 fn proof_market_zk_idempotent_claim_refunds_creator_without_paying_prover() {
+    let refunded = a_task_for_a_claim_somebody_else_landed(false);
+    assert_eq!(refunded, (2_000, 0));
+    let copied = a_task_for_a_claim_somebody_else_landed(true);
+    assert_eq!(copied, (0, 2_000));
+
+    zk_domain_advances_1000_consecutive_32b_chained_transitions_and_rejects_prover_chosen_roots();
+}
+
+/// What the creator got back and what the assigned prover is owed for a claim
+/// another account landed, before the assignment or after it.
+fn a_task_for_a_claim_somebody_else_landed(after_assignment: bool) -> (u64, u64) {
     let mut bc = fresh_chain();
     let (proof, pi, program) = real_proof();
     register_domain_allowing(&mut bc, 1, &program);
@@ -994,13 +1053,16 @@ fn proof_market_zk_idempotent_claim_refunds_creator_without_paying_prover() {
         .unwrap();
 
     // First prover advances domain 1 height 1 directly.
-    bc.submit_zk_proof(submission(first_prover, 1, 1, &proof, &pi, &program))
-        .unwrap();
+    let direct = submission(first_prover, 1, 1, &proof, &pi, &program);
+    if !after_assignment {
+        bc.submit_zk_proof(direct.clone()).unwrap();
+    }
 
-    // Creator funds a proof-market task for the already-proven (1, 1) claim.
+    // Creator funds a proof-market task for the same (1, 1) claim.
+    let chain_id = bc.chain_id;
     let ctx = |sender| crate::settlement::domains::SettlementTxContext {
         sender,
-        chain_id: bc.chain_id,
+        chain_id,
         fee: 0,
         bls: || Box::new(crate::cross_domain::external::ethereum::AcceptAllBls),
     };
@@ -1039,6 +1101,11 @@ fn proof_market_zk_idempotent_claim_refunds_creator_without_paying_prover() {
     )
     .unwrap();
 
+    if after_assignment {
+        bc.state.current_block_height += 1;
+        bc.submit_zk_proof(direct).unwrap();
+    }
+
     let prover_bal_before = bc.state.get_balance(&second_prover);
     let creator_bal_before = bc.state.get_balance(&creator);
     let sub = submission(second_prover, 1, 1, &proof, &pi, &program);
@@ -1055,14 +1122,19 @@ fn proof_market_zk_idempotent_claim_refunds_creator_without_paying_prover() {
     .unwrap();
 
     assert!(bc.state.proof_market.active_tasks.is_empty());
-    assert!(bc.state.proof_market.pending_receipts.is_empty());
-    assert_eq!(bc.state.get_balance(&creator), creator_bal_before + reward);
     assert_eq!(
         bc.state.get_balance(&second_prover),
         prover_bal_before - fee
     );
-
-    zk_domain_advances_1000_consecutive_32b_chained_transitions_and_rejects_prover_chosen_roots();
+    let owed: u64 = bc
+        .state
+        .proof_market
+        .pending_receipts
+        .iter()
+        .inspect(|receipt| assert_eq!(receipt.prover, second_prover))
+        .map(|receipt| receipt.reward_claimed)
+        .sum();
+    (bc.state.get_balance(&creator) - creator_bal_before, owed)
 }
 
 fn zk_domain_advances_1000_consecutive_32b_chained_transitions_and_rejects_prover_chosen_roots() {
@@ -1079,7 +1151,7 @@ fn zk_domain_advances_1000_consecutive_32b_chained_transitions_and_rejects_prove
     // Register ZK domain 9 with a full 32-byte non-zero genesis_state_root
     // (including non-zero upper 16 bytes) via the canonical registration validator.
     let genesis_root = [0xA5u8; 32];
-    let mut dom = crate::domain::plugin::default_domain(
+    let mut dom = crate::domain::default_domain(
         9,
         crate::domain::ConsensusKind::Zk,
         9009,
@@ -1234,5 +1306,110 @@ fn zk_domain_advances_1000_consecutive_32b_chained_transitions_and_rejects_prove
             .expect("domain 9")
             .last_committed_height,
         1_000
+    );
+}
+
+/// A rule that reads its caller and the height, and writes both down.
+fn context_reader() -> Vec<u64> {
+    use bud_isa::{Instruction, Opcode};
+    let inst = |opcode, rd, rs1, imm| {
+        Instruction {
+            opcode,
+            rd,
+            rs1,
+            rs2: 0,
+            imm,
+        }
+        .encode()
+    };
+    let mut program = Vec::new();
+    for (slot, number) in [10, 11, 12, 13, 2, 3].into_iter().enumerate() {
+        program.push(inst(Opcode::Syscall, 1, 0, number));
+        program.push(inst(Opcode::SWrite, 0, 1, slot as i32));
+    }
+    program.push(inst(Opcode::Halt, 0, 0, 0));
+    program
+}
+
+/// The proof system shows that a rule held for the caller and the height it
+/// was shown. Who really asks, and when, the hub has to say: a rule that lets
+/// one account write or closes at a block is worth nothing if the prover names
+/// both.
+#[test]
+fn a_zk_rule_sees_the_account_and_the_height_the_hub_sees() {
+    use crate::execution::zkvm::{address_to_four_words, prove_transition, TxContext};
+    use crate::prover::statement_context;
+    const NOW: u64 = 500;
+
+    let mut bc = fresh_chain();
+    bc.state.current_block_height = NOW;
+    let program = context_reader();
+    let bytecode: Vec<u8> = program.iter().flat_map(|word| word.to_le_bytes()).collect();
+    register_domain_allowing(&mut bc, 1, &program);
+    // Every word past the field, where the machine hands out its remainder.
+    let owner = addr(0xFF);
+    let thief = addr(0x42);
+    let fee = bc.state.registry.params().proof_submission_fee;
+    for who in [owner, thief] {
+        bc.state.add_balance(&who, fee * 4);
+    }
+    let mut offer = |sender, context| {
+        let run = prove_transition(
+            &bytecode,
+            DEFAULT_CONTRACT_GAS_LIMIT,
+            45262,
+            context,
+            |_| Ok(()),
+        )
+        .expect("a true proof");
+        crate::settlement::domains::submit_zk_proof(
+            &mut bc.state,
+            &submission(sender, 1, 10, &run.proof, &run.public_inputs, &run.program),
+            45262,
+            NOW,
+            0,
+        )
+    };
+    let honest = statement_context(&program, &owner, NOW - 3);
+    assert_eq!(honest.sender_words, address_to_four_words(&owner));
+
+    for (what, context) in [
+        ("the owner's name", honest),
+        (
+            "no name",
+            TxContext {
+                sender: 0,
+                sender_words: [0; 4],
+                ..honest
+            },
+        ),
+    ] {
+        let err = offer(thief, context).expect_err(what);
+        assert!(err.contains("another caller"), "{what}: {err}");
+    }
+    for height in [0, NOW + 1, NOW - 129] {
+        let context = TxContext {
+            block_height: height,
+            ..honest
+        };
+        let err = offer(owner, context).expect_err("not a height of now");
+        assert!(err.contains("block height"), "{height}: {err}");
+    }
+    let err = offer(owner, TxContext { nonce: 7, ..honest }).expect_err("a nonce");
+    assert!(err.contains("nonce"), "{err}");
+    let taken = offer(owner, honest).expect("the owner's own proof, now");
+    assert!(matches!(taken, ProofAcceptance::Accepted { .. }));
+
+    // A rule that reads neither is asked for neither.
+    let silent = sample_bytecode();
+    let silent: Vec<u64> = silent
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|word| u64::from_le_bytes(*word))
+        .collect();
+    assert_eq!(
+        statement_context(&silent, &owner, NOW),
+        TxContext::default()
     );
 }

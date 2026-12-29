@@ -244,6 +244,22 @@ pub struct DomainRecord {
     pub crypto_facts: CryptoFacts,
 }
 
+impl DomainRecord {
+    /// Whether the chain is out of service over a doubt nobody has answered:
+    /// faulted, isolated, or retired out of either. Retirement answers
+    /// nothing, so a registrant cannot end a dispute by leaving.
+    #[must_use]
+    pub(crate) fn is_stopped(&self) -> bool {
+        let doubtful = |state| matches!(state, DomainState::Faulted | DomainState::QuantumIsolated);
+        doubtful(self.state)
+            || (self.state == DomainState::Retired
+                && self
+                    .history
+                    .last()
+                    .is_some_and(|event| doubtful(event.from)))
+    }
+}
+
 /// Builds the profile. Reads the record and nothing else - the signature is
 /// the guarantee: there is no parameter into which an opinion could be
 /// smuggled.

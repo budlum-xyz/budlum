@@ -34,9 +34,6 @@ pub fn verify_lock(lock: &OutputLock, manifest: &LoRaManifest) -> Result<(), Str
     if lock.manifest_digest == [0u8; 32] {
         return Err("the output lock manifest digest cannot be all zero".to_string());
     }
-    if lock.manifest_digest == [0u8; 32] {
-        return Err("the output lock manifest digest cannot be all zero".to_string());
-    }
     if lock.manifest_digest != manifest.digest() {
         return Err("the output lock does not match the manifest digest".to_string());
     }

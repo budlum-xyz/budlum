@@ -33,9 +33,7 @@
 //! any address at any height.
 //!
 //! They are gated rather than deleted, because devnet and the RPC tests do
-//! need funded accounts. The gate is the chain id, matching
-//! `mainnet_requires_signed_remote_snapshot`, which is how this tree already
-//! asks the question.
+//! need funded accounts. The gate is the chain id.
 
 use crate::chain::blockchain::Blockchain;
 use crate::consensus::pow::PoWEngine;

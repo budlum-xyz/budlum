@@ -492,10 +492,15 @@ fn check_absorption(src: &str, name: &str, problems: &mut Vec<String>, checked: 
         return;
     }
 
-    let sec_line = lines[..stop]
+    let Some(sec_line) = lines[..stop]
         .iter()
         .position(|l| l.contains("security_parameters()"))
-        .expect("checked above");
+    else {
+        problems.push(format!(
+            "{name}.rs does not absorb `security_parameters()` on a line of its own before its first challenge."
+        ));
+        return;
+    };
     let sec_stmt = lines[sec_line];
     let after_sec = lines[sec_line..stop].join("\n");
     let binding = let_binding(sec_stmt);

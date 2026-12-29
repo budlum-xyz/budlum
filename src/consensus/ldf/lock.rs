@@ -10,7 +10,8 @@
 //!   ranked by `SHA-256(tag, randomness, height, round, seat, member)`; the
 //!   first [`super::params::LdfParams::max_lock_ranks`] distinct members are
 //!   the lock leaders in rank order. Rank `r` may lock once rank `r - 1` has
-//!   had `lock_rank_timeout_ms` without a lock.
+//!   had `lock_rank_timeout_ms` without a lock. A height has one lock round,
+//!   [`LOCK_ROUND`]: a leader does not pick the order it is ranked in.
 //! * **HCLE reveal.** The lock opens one link of the leader's SHA-256 HCLE
 //!   chain; the chain advances the leader's commitment to the reveal.
 //! * **Ladder.** Each locked block extends a sequential SHA-256 ladder:
@@ -34,7 +35,7 @@
 //!   the LMS signature. The block that carries it charges it to the witness
 //!   budget ([`crate::consensus::budget::WITNESS_BUDGET_BYTES`]). Once the
 //!   block is final and past the retention window its witnesses are pruned:
-//!   the lock keeps its LMS leaf and its hash ([`PrunedSignature`]) and the
+//!   the lock keeps its hash ([`PrunedSignature`]) and the
 //!   header's lock and ladder fields stay for good. A pruned lock is
 //!   replayed on every rule but its signature, and only where the block's
 //!   witnesses were pruned.
@@ -50,7 +51,17 @@ use sha2::{Digest, Sha256};
 
 use super::lanes::{work_hcle_opens, CommitteeSeat, LaneMember, LaneSet};
 use super::params::LdfParams;
-use super::sig::Lane;
+use super::sig::{Lane, LaneKey, LaneRole};
+
+/// The round every block lock names.
+///
+/// A height that gets no lock waits out its block rounds and goes
+/// provisional; its lock leaders are ranked once. No header field says which
+/// round a lock was made in, so nothing else holds the lock to a round: with
+/// any round accepted, a committee member looked for one that ranked it first
+/// and led every lock it wanted, and two locks over one height counted as no
+/// equivocation when they named two rounds.
+pub const LOCK_ROUND: u32 = 0;
 
 /// Header flags of the lock state of a block.
 #[derive(
@@ -72,9 +83,20 @@ impl LaneFlags {
     /// The block is the last checkpoint block of its epoch and carries the
     /// next epoch's set commitments.
     pub const EPOCH_LAST: u8 = 1 << 4;
+    /// A lane B lock leader proposed the block in lane A's place
+    /// ([`super::fallback`]).
+    pub const FALLBACK: u8 = 1 << 5;
+    /// The chain runs on one lane as of the parent block: one lane is dead and
+    /// finality is of the `succession` grade ([`super::succession`]).
+    pub const ONE_LANE: u8 = 1 << 6;
     /// Every bit that has a meaning.
-    pub const KNOWN: u8 =
-        Self::LOCKED | Self::PROVISIONAL | Self::CATCH_UP | Self::CHECKPOINT | Self::EPOCH_LAST;
+    pub const KNOWN: u8 = Self::LOCKED
+        | Self::PROVISIONAL
+        | Self::CATCH_UP
+        | Self::CHECKPOINT
+        | Self::EPOCH_LAST
+        | Self::FALLBACK
+        | Self::ONE_LANE;
 
     /// Whether `flag` is set.
     #[must_use]
@@ -125,7 +147,7 @@ pub struct BlockLockView<'a> {
     /// The block height.
     pub height: u64,
     /// The leader round the block claims: how many round timeouts after its
-    /// parent it was produced. On the PoS chain this is the round the block
+    /// parent it was produced. On the `PoS` chain this is the round the block
     /// nonce carries, which validation already prices against the parent's
     /// timestamp; the block slot is the height there, so it cannot say how
     /// long a block waited.
@@ -227,13 +249,12 @@ pub struct BlockLock {
 /// This type is exposed for the tests in `src/consensus/ldf/mod.rs`.
 ///
 /// What a lock keeps of its signature once the witnesses of its block are
-/// pruned: the LMS leaf the signature used and the lock hash it gave. The
+/// pruned: the lock hash it gave. The leaf it used is not kept, because the
+/// height of the lock gives it ([`super::sig::LaneKey::lane_leaf`]). The
 /// header's ladder fields stay for good; the signature, nearly all of the
 /// record, goes with the witnesses after the retention window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrunedSignature {
-    /// The LMS leaf (`q`) the signature used.
-    pub leaf: u32,
     /// [`BlockLock::hash`] of the signed lock.
     pub hash: [u8; 32],
 }
@@ -254,6 +275,11 @@ pub enum LockError {
     UnknownLeader,
     /// The signature did not verify.
     BadSignature,
+    /// The lock names a round other than [`LOCK_ROUND`].
+    WrongRound {
+        /// The round it names.
+        round: u32,
+    },
     /// A block without a lock before `provisional_min_round`.
     MissingLock { round: u32 },
 }
@@ -261,13 +287,15 @@ pub enum LockError {
 /// The length of [`BlockLock::message`]: a tag, the lane byte and fixed-width
 /// fields only.
 #[cfg(test)]
-const LOCK_MESSAGE_LEN: usize = 18 + 1 + 8 + 8 + 4 + 32 + 32 + 8 + 32 + 1 + 32 + 32;
+const LOCK_MESSAGE_LEN: usize = 16 + 18 + 1 + 8 + 8 + 4 + 32 + 32 + 8 + 32 + 1 + 32 + 32;
 
 impl BlockLock {
-    /// The bytes the leader signs.
+    /// The bytes the leader signs: under `BDLM/LDF/SEAL/V2`, the context of
+    /// the producer's seal, as both T0 signatures are.
     #[must_use]
     pub fn message(&self) -> Vec<u8> {
-        let mut m = b"BDLM_BLOCK_LOCK_V1".to_vec();
+        let mut m = crate::crypto::ctx::LDF_SEAL_V2.to_vec();
+        m.extend_from_slice(b"BDLM_BLOCK_LOCK_V1");
         m.push(Lane::B.tag());
         m.extend_from_slice(&self.chain_id.to_le_bytes());
         m.extend_from_slice(&self.height.to_le_bytes());
@@ -292,34 +320,23 @@ impl BlockLock {
             .unwrap_or(usize::MAX)
     }
 
-    /// Whether this is a pruned lock: no signature, the kept leaf and hash
-    /// instead.
+    /// Whether this is a pruned lock: no signature, the kept hash instead.
     #[must_use]
     pub fn is_pruned(&self) -> bool {
         self.signature.is_empty() && self.pruned.is_some()
     }
 
-    /// This lock with its signature pruned: the LMS leaf (the first four
-    /// bytes of the signature, RFC 8554 `q`) and the lock hash are kept. A
-    /// lock already pruned, or one without a signature to read, comes back
-    /// unchanged.
+    /// This lock with its signature pruned: the lock hash is kept. A lock
+    /// already pruned, or one without a signature, comes back unchanged.
     #[must_use]
     pub fn without_signature(&self) -> Self {
-        let leaf = self
-            .signature
-            .get(..4)
-            .and_then(|q| <[u8; 4]>::try_from(q).ok())
-            .map(u32::from_be_bytes);
-        match leaf {
-            Some(leaf) if self.pruned.is_none() => Self {
-                signature: Vec::new(),
-                pruned: Some(PrunedSignature {
-                    leaf,
-                    hash: self.hash(),
-                }),
-                ..self.clone()
-            },
-            _ => self.clone(),
+        if self.signature.is_empty() || self.pruned.is_some() {
+            return self.clone();
+        }
+        Self {
+            signature: Vec::new(),
+            pruned: Some(PrunedSignature { hash: self.hash() }),
+            ..self.clone()
         }
     }
 
@@ -405,7 +422,8 @@ pub fn lock_order(
 pub struct LockContext<'a> {
     /// The committee seats of the epoch.
     pub committee: &'a [CommitteeSeat],
-    /// The committee as a lane set (keys).
+    /// The committee as it signs at the lock's height
+    /// ([`LaneSet::live_view`]).
     pub committee_set: &'a LaneSet,
     /// The epoch randomness.
     pub randomness: &'a [u8; 32],
@@ -417,32 +435,41 @@ pub struct LockContext<'a> {
     pub params: &'a LdfParams,
 }
 
-/// Verify `lock` and return the LMS leaf it used.
+/// Verify `lock` and return the leaf it used, counted along the lane
+/// ([`super::sig::LaneKey::lane_leaf`]).
 ///
 /// # Errors
 ///
-/// [`LockError`] for the wrong leader, a broken parent or ladder link, an
-/// HCLE reveal that does not open `hcle_commitment`, or a bad signature.
+/// [`LockError`] for another round, the wrong leader, a broken parent or
+/// ladder link, an HCLE reveal that does not open `hcle_commitment`, or a bad
+/// signature.
 pub fn verify_lock(
     lock: &BlockLock,
     ctx: &LockContext<'_>,
     hcle_commitment: &[u8; 32],
-) -> Result<u32, LockError> {
+) -> Result<u64, LockError> {
     if lock.pruned.is_some() {
         return Err(LockError::BadSignature);
     }
     let member = verify_lock_fields(lock, ctx, hcle_commitment)?;
-    match member
+    // A lock is a block message: role 0 at the block's own slot.
+    member
         .key
-        .verify(lock.height, &lock.message(), &lock.signature)
-    {
-        Ok(Some(leaf)) => Ok(leaf),
-        _ => Err(LockError::BadSignature),
-    }
+        .verify_role(
+            LaneRole::Block,
+            lock.height,
+            &lock.message(),
+            &lock.signature,
+        )
+        .map_err(|_| LockError::BadSignature)?;
+    member
+        .key
+        .lane_leaf(lock.height, LaneRole::Block)
+        .ok_or(LockError::BadSignature)
 }
 
-/// Verify a pruned `lock` on every rule but its signature, and return what
-/// it kept. The signature was checked when its block was first accepted;
+/// Verify a pruned `lock` on every rule but its signature, and return the
+/// leaf it used and the hash it kept. The signature was checked when its block was first accepted;
 /// only a block whose witnesses were pruned (by this node, or inside a
 /// segment a finality certificate ends, whose state roots still bind every
 /// field kept here) is replayed this way.
@@ -455,13 +482,16 @@ pub fn verify_pruned_lock(
     lock: &BlockLock,
     ctx: &LockContext<'_>,
     hcle_commitment: &[u8; 32],
-) -> Result<PrunedSignature, LockError> {
+) -> Result<(u64, [u8; 32]), LockError> {
     let kept = lock
         .pruned
         .filter(|_| lock.signature.is_empty())
         .ok_or(LockError::BadSignature)?;
-    verify_lock_fields(lock, ctx, hcle_commitment)?;
-    Ok(kept)
+    let leaf = verify_lock_fields(lock, ctx, hcle_commitment)?
+        .key
+        .lane_leaf(lock.height, LaneRole::Block)
+        .ok_or(LockError::BadSignature)?;
+    Ok((leaf, kept.hash))
 }
 
 /// Every lock rule but the signature; returns the leader's committee entry.
@@ -470,11 +500,14 @@ fn verify_lock_fields<'c>(
     ctx: &LockContext<'c>,
     hcle_commitment: &[u8; 32],
 ) -> Result<&'c LaneMember, LockError> {
+    if lock.round != LOCK_ROUND {
+        return Err(LockError::WrongRound { round: lock.round });
+    }
     let order = lock_order(
         ctx.committee,
         ctx.randomness,
         lock.height,
-        lock.round,
+        LOCK_ROUND,
         ctx.params,
     );
     if order.get(lock.rank as usize) != Some(&lock.leader) {
@@ -558,31 +591,46 @@ pub struct LockEquivocation {
 }
 
 impl LockEquivocation {
-    /// Verify the evidence against the committee lane set and return the
-    /// offender.
+    /// Verify the evidence against `keys`, the lane keys of the leader, and
+    /// return the offender. The two locks may stand under two of its keys: a
+    /// signer that changes its key between them has locked twice all the same.
     ///
     /// # Errors
     ///
+    /// [`LockError::UnknownLeader`] without a key,
     /// [`LockError::BadSignature`] when either lock does not verify, and
     /// [`LockError::WrongLeader`] when the locks are not one leader's two
     /// locks for one slot with different commitments.
-    pub fn verify(&self, committee_set: &LaneSet) -> Result<[u8; 32], LockError> {
+    pub fn verify(&self, keys: &[LaneKey]) -> Result<[u8; 32], LockError> {
         let (a, b) = (&self.first, &self.second);
         if a.leader != b.leader
             || a.height != b.height
             || a.round != b.round
             || a.chain_id != b.chain_id
-            || a.proposal_commit == b.proposal_commit
         {
             return Err(LockError::WrongLeader);
         }
-        let key = &committee_set
-            .get(&a.leader)
-            .ok_or(LockError::UnknownLeader)?
-            .key;
+        // Guardrail 10: one lock per rank and height. Two commitments break
+        // it; one is not evidence.
+        let messages = if a.proposal_commit == b.proposal_commit {
+            1
+        } else {
+            2
+        };
+        if crate::core::constitution::guard::check_one_seal_per_lane_per_slot(messages).is_ok() {
+            return Err(LockError::WrongLeader);
+        }
+        if keys.is_empty() {
+            return Err(LockError::UnknownLeader);
+        }
         for l in [a, b] {
-            key.verify(l.height, &l.message(), &l.signature)
-                .map_err(|_| LockError::BadSignature)?;
+            let message = l.message();
+            if !keys.iter().any(|key| {
+                key.verify_role(LaneRole::Block, l.height, &message, &l.signature)
+                    .is_ok()
+            }) {
+                return Err(LockError::BadSignature);
+            }
         }
         Ok(a.leader)
     }
@@ -641,6 +689,8 @@ mod tests {
                     weight: 100,
                     key: s.key(),
                     export_key: Vec::new(),
+                    next: None,
+                    standby: None,
                 })
                 .unwrap();
             signers.insert([i; 32], s);
@@ -678,7 +728,7 @@ mod tests {
             .signers
             .get_mut(&leader)
             .unwrap()
-            .sign(7, &lock.message())
+            .sign_role(7, LaneRole::Block, &lock.message())
             .unwrap();
         lock
     }
@@ -765,20 +815,48 @@ mod tests {
         assert_eq!(fork_choice(&c, &a), Ordering::Greater);
     }
 
+    /// Two locks as a leader signs them, on the block leaf of the height: a
+    /// second process with the same key file makes the second one. The proof
+    /// was once checked on the finality leaf, where no lock ever stands, so
+    /// no equivocation could be slashed.
     #[test]
     fn lock_equivocation_names_the_leader() {
         let mut f = fixture();
         let l1 = make_lock(&mut f, 0, [9; 32]);
-        let l2 = make_lock(&mut f, 0, [8; 32]);
+        let mut twin = fixture();
+        let l2 = make_lock(&mut twin, 0, [8; 32]);
+        let keys = [f.set.get(&l1.leader).unwrap().key.clone()];
         let ev = LockEquivocation {
             first: l1.clone(),
-            second: l2,
+            second: l2.clone(),
         };
-        assert_eq!(ev.verify(&f.set), Ok(l1.leader));
+        assert_eq!(ev.verify(&keys), Ok(l1.leader));
+        assert_eq!(ev.verify(&[]), Err(LockError::UnknownLeader));
+        let stranger = LaneSigner::lms(LmsHeight::H5, [0x77; 32], [0x77; 16]).key();
+        assert_eq!(
+            ev.verify(std::slice::from_ref(&stranger)),
+            Err(LockError::BadSignature)
+        );
+        // The leader changed its key between the two locks.
+        let mut moved = l2;
+        let mut next = LaneSigner::lms(LmsHeight::H5, [0x78; 32], [0x78; 16]);
+        moved.signature = next
+            .sign_role(7, LaneRole::Block, &moved.message())
+            .unwrap();
+        let across = LockEquivocation {
+            first: l1.clone(),
+            second: moved,
+        };
+        assert_eq!(across.verify(&keys), Err(LockError::BadSignature));
+        let [current] = keys.clone();
+        assert_eq!(
+            across.verify(&[stranger, next.key(), current]),
+            Ok(l1.leader)
+        );
         let same = LockEquivocation {
             first: l1.clone(),
             second: l1,
         };
-        assert_eq!(same.verify(&f.set), Err(LockError::WrongLeader));
+        assert_eq!(same.verify(&keys), Err(LockError::WrongLeader));
     }
 }

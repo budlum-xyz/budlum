@@ -1,5 +1,5 @@
-//! End-to-end security tests for UniversalPaymentRouter, offline spend
-//! vouchers, AssetEquivalenceClass, PaymentStatusReport, and canonical
+//! End-to-end security tests for `UniversalPaymentRouter`, offline spend
+//! vouchers, `AssetEquivalenceClass`, `PaymentStatusReport`, and canonical
 //! payment request URIs.
 
 use std::collections::BTreeSet;
@@ -76,6 +76,7 @@ fn offline_voucher_cannot_outlive_parent_account_or_use_zero_account_or_exceed_n
     let registry = SchemeStatusRegistry::genesis();
     let mut account = PreauthorizedSpendAccount {
         account_id: [0xAA; 32],
+        chain_id: 1,
         payer_policy_keys: Vec::new(),
         asset_id: [0xBB; 32],
         spend_cap_atoms: 1_000_000,

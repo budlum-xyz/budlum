@@ -116,6 +116,12 @@ const ALLOWED_FILES: &[&str] = &[
 const ALLOWED_DIRS: &[&str] = &[
     "crates/budlum-explorer/browser/l10n/tr-TR/",
     "mobile/android/app/src/main/res/values-tr/",
+    // The example page of the QR video machine, delivered in Turkish and kept
+    // byte for byte. The gateway serves pages of its own, in English.
+    "crates/bud-web/page/",
+    // What the reader of texts has read before it meets a content: sentences
+    // in many languages. Its bytes are part of the BQV3 format.
+    "crates/bud-qrv/reading/",
 ];
 
 /// The one Turkish word that may appear anywhere: the label on the link to the
@@ -165,6 +171,7 @@ const TURKISH_WORDS: &[&str] = &[
     "acikla",
     "adresleme",
     "agac",
+    "aktif",
     "alinir",
     "altinda",
     "anahtar",
@@ -183,10 +190,12 @@ const TURKISH_WORDS: &[&str] = &[
     "baska",
     "bayraga",
     "baytlik",
+    "beklen",
     "belirtir",
     "betigin",
     "birakir",
     "birlikte",
+    "bulundu",
     "butun",
     "buyuk",
     "cagir",
@@ -214,6 +223,7 @@ const TURKISH_WORDS: &[&str] = &[
     "edilir",
     "edilmeli",
     "eklenir",
+    "emilim",
     "gecerken",
     "gecerli",
     "gecersiz",
@@ -223,12 +233,15 @@ const TURKISH_WORDS: &[&str] = &[
     "gereken",
     "gerekir",
     "gerekli",
+    "getiri",
     "girdi",
     "gizli",
+    "gonder",
     "gorunur",
     "guvenl",
     "hangi",
     "herhangi",
+    "hesapland",
     "hicbir",
     "hizli",
     "icerik",
@@ -236,6 +249,7 @@ const TURKISH_WORDS: &[&str] = &[
     "iliski",
     "ilki",
     "imzalama",
+    "indiril",
     "isaretlemek",
     "kademesi",
     "kanarya",
@@ -245,6 +259,7 @@ const TURKISH_WORDS: &[&str] = &[
     "kapiyi",
     "kararsiz",
     "katman",
+    "kaydet",
     "kaydi",
     "kayit",
     "kilidi",
@@ -272,16 +287,21 @@ const TURKISH_WORDS: &[&str] = &[
     "onceki",
     "oncesi",
     "onemli",
+    "oneri",
+    "opsiyonel",
     "ornegin",
     "ornek",
     "ozellik",
     "ozet",
     "parcasi",
+    "pasif",
     "reddedil",
     "sadece",
     "satir",
     "sayfa",
+    "sekmesi",
     "sessizce",
+    "seviye",
     "silinen",
     "sinir",
     "siralanir",
@@ -289,6 +309,7 @@ const TURKISH_WORDS: &[&str] = &[
     "sisirilmis",
     "sonraki",
     "sonrasi",
+    "sonuc",
     "soylemeyen",
     "surum",
     "surumunde",
@@ -296,6 +317,7 @@ const TURKISH_WORDS: &[&str] = &[
     "tarafindan",
     "tasima",
     "tohumunu",
+    "turetil",
     "turetir",
     "tutulan",
     "tutulur",
@@ -315,6 +337,7 @@ const TURKISH_WORDS: &[&str] = &[
     "yerine",
     "yerlesim",
     "yukaridaki",
+    "yukle",
     "yurut",
     "zorunlu",
 ];
@@ -652,8 +675,7 @@ pub fn run(root: &Path) -> Result<String, String> {
             msg.push('\n');
         }
         if n > report_limit() {
-            writeln!(msg, "  ... and {} more", n - report_limit())
-                .expect("writing to a String cannot fail");
+            let _ = writeln!(msg, "  ... and {} more", n - report_limit());
         }
         msg.push_str(
             "\n  The tree is written in English. Translate the line.\n  \
@@ -675,8 +697,7 @@ pub fn run(root: &Path) -> Result<String, String> {
             msg.push('\n');
         }
         if n > report_limit() {
-            writeln!(msg, "  ... and {} more", n - report_limit())
-                .expect("writing to a String cannot fail");
+            let _ = writeln!(msg, "  ... and {} more", n - report_limit());
         }
         msg.push_str(
             "\n  These files carry less Turkish than recorded, which is progress the\n  \
@@ -719,7 +740,9 @@ fn build_clean_tree(root: &Path) -> std::io::Result<()> {
 
 fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     for f in sorted_walk(src) {
-        let rel = f.strip_prefix(src).expect("walked file is under src");
+        let rel = f
+            .strip_prefix(src)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
         let target = dst.join(rel);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
@@ -1040,6 +1063,22 @@ fn collision_canaries(clean: &Path, tmp: &Path) -> Result<usize, String> {
     Ok(ran)
 }
 
+/// Canaries for the reading book of BQV3.
+fn book_canaries(ran: &mut usize, clean: &Path, tmp: &Path) -> Result<(), String> {
+    // The reading book of BQV3 is format; the code beside it is not exempt.
+    for (tag, file, accepted) in [
+        ("book", "crates/bud-qrv/reading/30.txt", true),
+        ("bookspill", "crates/bud-qrv/src/note.txt", false),
+    ] {
+        let text = "Bir varmış bir yokmuş.\n";
+        if counted_accepts_with(ran, clean, tmp, tag, file, text)? != accepted {
+            let _ = fs::remove_dir_all(tmp);
+            return Err(format!("canary: {file} was not judged as it should be"));
+        }
+    }
+    Ok(())
+}
+
 /// Canaries for the three exemptions: the Turkish README, the localisation
 /// directory, the word "Türkçe" - and the proper nouns that carry
 /// non-Turkish diacritics.
@@ -1107,6 +1146,8 @@ fn exemption_canaries(clean: &Path, tmp: &Path) -> Result<usize, String> {
             "canary: the Android localisation exemption leaked into the default locale",
         ));
     }
+
+    book_canaries(&mut ran, clean, tmp)?;
 
     // The exemption must not spill over: the same text one directory up, or in
     // another locale, is still a finding.
@@ -1255,7 +1296,7 @@ const CANARY_GROUPS: [CanaryGroup; 5] = [
 /// Hard-coded on purpose. A group that stops testing anything still returns
 /// `Ok`, so the only way to notice is to know the number beforehand. Raise it
 /// deliberately when a canary is added; a drop is a defect.
-const EXPECTED_CANARIES: usize = 76;
+const EXPECTED_CANARIES: usize = 78;
 
 pub fn self_test() -> Result<String, String> {
     let tmp = scratch_dir()?;

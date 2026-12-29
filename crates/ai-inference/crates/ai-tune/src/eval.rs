@@ -179,9 +179,11 @@ impl EvalReport {
         self.passed() as f64 / self.cases.len() as f64
     }
 
+    /// Whether every case passed. A report without cases graded nothing, so
+    /// it does not count as one that passed.
     #[must_use]
     pub fn all_passed(&self) -> bool {
-        self.passed() == self.total()
+        !self.cases.is_empty() && self.passed() == self.total()
     }
 }
 
@@ -380,6 +382,13 @@ impl EvalGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_report_passes_no_gate() {
+        let report = run_eval(&[], |_| String::new());
+        assert!(!report.all_passed());
+        assert!(!EvalGate::perfect().passes(&report));
+    }
 
     #[test]
     fn exact_grades_a_correct_answer_as_pass() {

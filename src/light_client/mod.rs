@@ -26,14 +26,16 @@
 //! whose `set_hash` differs from the trusted one is rejected, not silently
 //! followed. A set change needs a new trust anchor out-of-band.
 //!
-//! WIRING: library - check_value_gate_liveness, verify_for_chain, verify_multi_hop_light_route: the client side of the light client, called by a wallet or a relayer that follows a remote chain; the node itself serves the proofs and does not verify them.
+//! WIRING: library - `check_value_gate_liveness`, `verify_for_chain`, `verify_multi_hop_light_route`: the client side of the light client, called by a wallet or a relayer that follows a remote chain; the node itself serves the proofs and does not verify them.
 
 /// Export proof profiles (`evm-ldf`, `wasm-ldf`): the hub verified by another chain.
 pub mod export_profile;
 /// Checkpoint proofs and trust anchors for clients that run no node.
 pub mod ldf_proof;
+/// Succession proofs (one-lane mode) for clients that run no node.
+pub mod succession;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::chain::finality::{FinalityCert, ValidatorSetSnapshot};
@@ -47,10 +49,10 @@ use crate::network::protocol::is_canonical_hash;
 ///
 /// Caps light-client memory against unbounded header-segment downloads between
 /// checkpoint advances while keeping full multi-epoch sync segments admissible.
-pub const MAX_LINKED_HEADERS: usize = 8_192;
+pub(crate) const MAX_LINKED_HEADERS: usize = 8_192;
 
 /// Maximum hop count permitted inside a single [`UniversalLightPacket`].
-pub const MAX_UNIVERSAL_ROUTE_HOPS: usize = 4;
+const MAX_UNIVERSAL_ROUTE_HOPS: usize = 4;
 
 /// Routing safety policy enforced by [`LightClient::verify_multi_hop_light_route`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +75,12 @@ pub struct UniversalRoutePolicy {
     /// `Some` and differ, verification fails closed. If both are `None`, value
     /// routes remain fail-closed.
     pub trusted_domains_root: Option<crate::domain::types::Hash32>,
+    /// Refuse a route through any domain whose finality the proof does not
+    /// verify itself (`UlpVerificationMode::HubVerified`). Every domain is
+    /// hub-verified today, so a policy that sets this refuses every route:
+    /// it is how a client that will not trust the hub's own verification
+    /// says so.
+    pub require_zk_verified: bool,
 }
 
 impl UniversalRoutePolicy {
@@ -89,6 +97,7 @@ impl UniversalRoutePolicy {
             crqc_alarm_active,
             require_pq_on_crqc_alarm: true,
             trusted_domains_root: None,
+            require_zk_verified: false,
         }
     }
 
@@ -110,6 +119,7 @@ impl UniversalRoutePolicy {
             crqc_alarm_active,
             require_pq_on_crqc_alarm: true,
             trusted_domains_root: Some(trusted_domains_root),
+            require_zk_verified: false,
         }
     }
 }
@@ -245,16 +255,6 @@ impl fmt::Display for LightClientError {
 
 impl std::error::Error for LightClientError {}
 
-/// The wire requests a transport must issue from the current trust anchor.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LightSyncPlan {
-    /// `GetHeaders { locator, limit }` starting at the trusted block hash.
-    pub headers_locator: Vec<String>,
-    /// The next checkpoint height the light client needs a certificate for.
-    /// `None` when the anchor already sits at or above the target.
-    pub next_checkpoint_height: Option<u64>,
-}
-
 /// A light client holding one trusted validator-set commitment.
 #[derive(Debug, Clone)]
 pub struct LightClient {
@@ -269,6 +269,9 @@ pub struct LightClient {
     lane_roots: Option<LaneSetRoots>,
     /// The finality policy the client's chain runs.
     policy_id: u32,
+    /// The lane schemes the hub has disabled, pinned with the trust anchor
+    /// ([`Self::with_disabled_schemes`]).
+    disabled_schemes: BTreeSet<u16>,
     /// The newest finality certificate whose rows the client has reported.
     /// A later certificate must continue it: it may not be older, and it may
     /// not report a domain it certified at a lower height.
@@ -279,7 +282,6 @@ pub struct LightClient {
 /// What a light client's verified checkpoints rest on. Shown to the user
 /// beside every answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// WIRING: light-client surface - the sync doors that read it land with their wiring.
 pub enum TrustMode {
     /// The two lane majorities: the trusted lane sets' LDF certificates and,
     /// across set changes, the deep lock bridge chain.
@@ -326,6 +328,7 @@ impl LightClient {
             linked: BTreeMap::new(),
             lane_roots: None,
             policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
+            disabled_schemes: BTreeSet::new(),
             accepted_certificate: None,
         })
     }
@@ -350,6 +353,23 @@ impl LightClient {
     pub const fn with_lane_roots(mut self, roots: LaneSetRoots) -> Self {
         self.lane_roots = Some(roots);
         self
+    }
+
+    /// Trust that the hub has disabled these lane schemes: a member whose
+    /// primary key is one of them signs with its standby. The list comes from
+    /// the trust anchor, never from the export. A standby is from the hash
+    /// family of the other lane, so a client that took it on an exporter's
+    /// word would count one broken family in both lanes.
+    #[must_use]
+    pub fn with_disabled_schemes(mut self, schemes: BTreeSet<u16>) -> Self {
+        self.disabled_schemes = schemes;
+        self
+    }
+
+    /// The lane schemes this client trusts to be disabled.
+    #[must_use]
+    pub const fn disabled_schemes(&self) -> &BTreeSet<u16> {
+        &self.disabled_schemes
     }
 
     /// The pinned lane set roots, if any.
@@ -447,7 +467,7 @@ impl LightClient {
                 "the LDF certificate names another state root".into(),
             ));
         }
-        ldf.verify(lane_a, committee, self.policy_id)
+        ldf.verify_live(lane_a, committee, self.policy_id, &self.disabled_schemes)
             .map_err(|e| LightClientError::VerificationFailed(format!("LDF certificate: {e:?}")))?;
         Ok(())
     }
@@ -701,14 +721,12 @@ impl LightClient {
     /// carry the root derived from `committee`, every entry must match a member, every signature
     /// must verify, and the quorum is the weight of the verified signers.
     ///
-    /// Convenience: exposed for light-client committee batch callers.
-    ///
     /// # Errors
     ///
     /// Returns [`LightClientError::VerificationFailed`] when the aggregated
     /// batch does not match the committee, carries a signature that does not
     /// verify, or does not meet `required_weight`.
-    pub fn verify_committee_batch<F>(
+    pub(crate) fn verify_committee_batch<F>(
         batch: &bud_proof::sigagg::AggregatedSignatureBatch,
         committee: &[bud_proof::sigagg::CommitteeMember],
         required_weight: u64,
@@ -740,7 +758,7 @@ impl LightClient {
     ///
     /// Returns [`LightClientError`] if `checkpoint.block_hash` is not a 32-byte
     /// hex digest, does not match `batch.message_digest`, or fails
-    /// [`Self::verify_committee_batch`].
+    /// `Self::verify_committee_batch`.
     pub fn apply_committee_batch_checkpoint<F>(
         &self,
         checkpoint: &VerifiedCheckpoint,
@@ -963,9 +981,8 @@ impl LightClient {
     /// anchored at `checkpoint` + `global_header` through a single succinct
     /// `ULP-1` proof bundle.
     ///
-    /// Verification complexity is `O(1)` STARK verification plus `O(log C)`
-    /// claim-inclusion checks and `O(hops * log D)` domain-inclusion checks,
-    /// independent of the total claim set `C` and external domain count `D`.
+    /// The client verifies one STARK, FRI included, and `O(hops * log D)`
+    /// domain-inclusion hashes for `D` external domains.
     /// Under an active quantum canary alarm (`policy.crqc_alarm_active`),
     /// any route traversing a domain without verified post-quantum security is
     /// rejected fail-closed before acceptance.
@@ -985,7 +1002,6 @@ impl LightClient {
         global_header: &crate::consensus::global_block::GlobalBlockHeader,
         packet: &UniversalLightPacket,
         policy: &UniversalRoutePolicy,
-        registry: &crate::crypto::scheme::SchemeStatusRegistry,
     ) -> Result<VerifiedUniversalRoute, LightClientError> {
         use crate::aggregation::universal_light_proof::{
             open_universal_light_proof, MAX_ULP_OUTFLOW_BPS,
@@ -1066,7 +1082,6 @@ impl LightClient {
             verified_hub_chain_id,
             &hub_root,
             expected_settlement_epoch,
-            registry,
         )
         .map_err(|e| LightClientError::VerificationFailed(e.to_string()))?;
         if ulp_header.domains_merkle_root != trusted_domains_root {
@@ -1156,6 +1171,16 @@ impl LightClient {
                         endpoint.domain_id, endpoint.outflow_bps, effective_ceiling
                     )));
                 }
+                if policy.require_zk_verified
+                    && endpoint.verification_mode
+                        != crate::aggregation::universal_light_proof::UlpVerificationMode::ZkVerified
+                {
+                    return Err(LightClientError::VerificationFailed(format!(
+                        "ULP-1 domain {} is hub-verified and the policy requires a proven \
+                         finality check",
+                        endpoint.domain_id
+                    )));
+                }
                 let endpoint_pq = endpoint.kind.is_post_quantum_safe(endpoint.pq_attested);
                 post_quantum_clean &= endpoint_pq;
                 if policy.crqc_alarm_active && policy.require_pq_on_crqc_alarm && !endpoint_pq {
@@ -1208,23 +1233,6 @@ impl LightClient {
         })
     }
 
-    /// Evaluates Phase-A dual finality parity between the native finality path
-    /// and a secondary zkVM proof (`TA8`).
-    ///
-    /// Convenience: exposed for checkpoint dual-finality callers.
-    #[must_use]
-    pub fn evaluate_checkpoint_phase_a(
-        domain_id: crate::domain::types::DomainId,
-        native_result: (bool, crate::domain::types::Hash32),
-        zkvm_result: Option<(bool, crate::domain::types::Hash32)>,
-    ) -> crate::cross_domain::external::phase_a_dual::PhaseAVerdict {
-        crate::cross_domain::external::phase_a_dual::evaluate_phase_a_dual(
-            domain_id,
-            native_result,
-            zkvm_result,
-        )
-    }
-
     /// Classifies a finalized checkpoint height against `proven_height` under
     /// the bounded batch-proof lag rule (`TA5`).
     ///
@@ -1233,11 +1241,8 @@ impl LightClient {
     pub const fn checkpoint_proof_status(
         block_height: u64,
         proven_height: u64,
-    ) -> crate::cross_domain::external::phase_a_dual::RootProofStatus {
-        crate::cross_domain::external::phase_a_dual::classify_root_proof_status(
-            block_height,
-            proven_height,
-        )
+    ) -> crate::settlement::finality_gate::RootProofStatus {
+        crate::settlement::finality_gate::classify_root_proof_status(block_height, proven_height)
     }
 
     /// Evaluates a cross-domain value gate against both the universal finality
@@ -1270,17 +1275,6 @@ impl LightClient {
             required_binds,
             liveness,
         )
-    }
-
-    /// The wire requests a transport must issue from this anchor: a
-    /// `GetHeaders` locator rooted at the trusted hash, and the next
-    /// checkpoint height a certificate is needed for.
-    #[must_use]
-    pub fn sync_plan(&self, interval: u64, target_height: u64) -> LightSyncPlan {
-        LightSyncPlan {
-            headers_locator: vec![self.trusted.block_hash.clone()],
-            next_checkpoint_height: self.next_checkpoint_height(interval, target_height),
-        }
     }
 }
 
@@ -1323,7 +1317,7 @@ impl RemoteStateView {
     /// Canonical commitment binding `remote_domain_id` and `remote_state_root`
     /// into `GlobalBlockHeader::domain_commitment_root`.
     #[must_use]
-    pub fn expected_domain_commitment(
+    pub(crate) fn expected_domain_commitment(
         remote_domain_id: u64,
         remote_state_root: &[u8; 32],
     ) -> [u8; 32] {
@@ -1905,7 +1899,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_plan_targets_the_next_checkpoint() {
+    fn the_next_checkpoint_is_above_the_anchor() {
         let client = LightClient::new(TrustedCheckpoint {
             height: 4,
             block_hash: "0".repeat(64),
@@ -1916,10 +1910,6 @@ mod tests {
         assert_eq!(client.next_checkpoint_height(10, 50), Some(10));
         assert_eq!(client.next_checkpoint_height(10, 9), None);
         assert_eq!(client.next_checkpoint_height(10, 20), Some(10));
-
-        let plan = client.sync_plan(10, 50);
-        assert_eq!(plan.headers_locator, vec!["0".repeat(64)]);
-        assert_eq!(plan.next_checkpoint_height, Some(10));
 
         let at_checkpoint = LightClient::new(TrustedCheckpoint {
             height: 10,
@@ -2154,7 +2144,7 @@ mod tests {
         })
         .unwrap();
 
-        let b1_a = Block::new_with_chain_id(1, h0.hash.clone(), Vec::new(), TEST_CHAIN_ID);
+        let b1_a = Block::new_with_chain_id(1, h0.hash, Vec::new(), TEST_CHAIN_ID);
         let h1_a = BlockHeader::from_block(&b1_a);
         client
             .verify_header_chain(std::slice::from_ref(&h1_a))
@@ -2199,7 +2189,7 @@ mod tests {
         let good_cp = VerifiedCheckpoint {
             height: 1,
             block_hash: h1_a.hash.clone(),
-            set_hash: trusted_set.clone(),
+            set_hash: trusted_set,
             epoch: 0,
             state_root: h1_a.state_root.clone(),
         };
@@ -2245,16 +2235,8 @@ mod tests {
         };
         use crate::consensus::global_block::GlobalBlockHeader;
         use crate::core::account::AccountState;
-        use crate::crypto::scheme::SchemeStatusRegistry;
 
-        let registry = SchemeStatusRegistry::genesis();
         let hub_chain_id: u32 = 45_262;
-        let agg_ctx = crate::aggregation::backend::TickCtx::from_seed(
-            hub_chain_id,
-            &zeroize::Zeroizing::new([0x42u8; 32]),
-            budlum_budl::lms::LmsHeight::H5,
-        );
-
         // Anchor checkpoint + finalized GlobalBlockHeader on a real LightClient.
         let mut state = AccountState::new();
         let global_header = GlobalBlockHeader {
@@ -2324,6 +2306,8 @@ mod tests {
                 security_weight: 500_000,
                 pq_attested: true,
                 outflow_bps: 800,
+                verification_mode:
+                    crate::aggregation::universal_light_proof::UlpVerificationMode::HubVerified,
             },
             UlpDomainSnapshot {
                 domain_id: 2,
@@ -2337,6 +2321,8 @@ mod tests {
                 security_weight: 300_000,
                 pq_attested: true,
                 outflow_bps: 700,
+                verification_mode:
+                    crate::aggregation::universal_light_proof::UlpVerificationMode::HubVerified,
             },
             UlpDomainSnapshot {
                 domain_id: 3,
@@ -2350,6 +2336,8 @@ mod tests {
                 security_weight: 450_000,
                 pq_attested: true,
                 outflow_bps: 600,
+                verification_mode:
+                    crate::aggregation::universal_light_proof::UlpVerificationMode::HubVerified,
             },
             UlpDomainSnapshot {
                 domain_id: 4,
@@ -2363,6 +2351,8 @@ mod tests {
                 security_weight: 900_000,
                 pq_attested: false, // classical BLS12-381 sync committee
                 outflow_bps: 900,
+                verification_mode:
+                    crate::aggregation::universal_light_proof::UlpVerificationMode::HubVerified,
             },
             UlpDomainSnapshot {
                 domain_id: 5,
@@ -2376,6 +2366,8 @@ mod tests {
                 security_weight: 250_000,
                 pq_attested: false, // classical Ed25519 committee
                 outflow_bps: 500,
+                verification_mode:
+                    crate::aggregation::universal_light_proof::UlpVerificationMode::HubVerified,
             },
             UlpDomainSnapshot {
                 domain_id: 6,
@@ -2389,6 +2381,8 @@ mod tests {
                 security_weight: 380_000,
                 pq_attested: true,
                 outflow_bps: 400,
+                verification_mode:
+                    crate::aggregation::universal_light_proof::UlpVerificationMode::HubVerified,
             },
         ];
 
@@ -2406,16 +2400,9 @@ mod tests {
         for d in [1usize, 3, 6] {
             let subset = all_six.get(..d).unwrap();
             let compiled = compile_ulp_program(hub_chain_id, d).unwrap();
-            let (bundle, sorted, metrics) = prove_universal_light_proof(
-                &compiled,
-                expected_settlement_epoch,
-                hub_root,
-                subset,
-                &agg_ctx,
-                d as u64,
-                &registry,
-            )
-            .expect("ULP-1 prove succeeds");
+            let (bundle, sorted, metrics) =
+                prove_universal_light_proof(&compiled, expected_settlement_epoch, hub_root, subset)
+                    .expect("ULP-1 prove succeeds");
             let inc = prove_ulp_domain_inclusion(&sorted, 1).unwrap();
             let t_ver = Instant::now();
             let hdr = crate::aggregation::universal_light_proof::open_universal_light_proof(
@@ -2424,25 +2411,17 @@ mod tests {
                 hub_chain_id,
                 &hub_root,
                 expected_settlement_epoch,
-                &registry,
             )
             .expect("ULP-1 verify succeeds");
             inc.verify(sorted.first().unwrap(), &hdr.domains_merkle_root)
                 .expect("O(log D) leaf verify succeeds");
             let verify_us = t_ver.elapsed().as_micros();
             println!(
-                "ULP_METRIC domains={d} vm_steps={} prove_ms={} verify_us={verify_us} stark_obj_bytes={} pcs_obj_bytes={} verify_stark_tx_bytes={} master_frame_bytes={} domain_merkle_bytes={}",
+                "ULP_METRIC domains={d} vm_steps={} prove_ms={} verify_us={verify_us} proof_bytes={} domain_merkle_bytes={}",
                 metrics.vm_trace_steps,
                 metrics.prove_ms,
-                metrics.stark_object_bytes,
-                metrics.pcs_object_bytes,
-                metrics.verify_stark_tx_bytes,
-                metrics.master_frame_bytes,
+                metrics.proof_bytes,
                 inc.encoded_len(),
-            );
-            assert!(
-                metrics.verify_stark_tx_bytes < metrics.pcs_object_bytes,
-                "Phase 5 split-STARK statement must be strictly smaller than full FRI PCS object"
             );
             if d == 6 {
                 six_bundle_opt = Some((compiled.program_hash, bundle, sorted));
@@ -2463,7 +2442,6 @@ mod tests {
                 &hub_root,
                 expected_settlement_epoch,
                 &sorted6,
-                &registry,
             )
             .expect("the honest bundle's declarations are its statement");
             let mut lied_epoch = bundle6.clone();
@@ -2476,7 +2454,6 @@ mod tests {
                     &hub_root,
                     expected_settlement_epoch,
                     &sorted6,
-                    &registry,
                 )
                 .is_err(),
                 "a declared epoch the proof never witnessed must be refused"
@@ -2491,7 +2468,6 @@ mod tests {
                     &hub_root,
                     expected_settlement_epoch,
                     &sorted6,
-                    &registry,
                 )
                 .is_err(),
                 "a declared domain root that is not the leaves' fold must be refused"
@@ -2506,7 +2482,6 @@ mod tests {
                     &hub_root,
                     expected_settlement_epoch,
                     &sorted6,
-                    &registry,
                 )
                 .is_err(),
                 "a declared outflow ceiling off the witnessed one must be refused"
@@ -2549,7 +2524,6 @@ mod tests {
                 &global_header,
                 &pq_route,
                 &UniversalRoutePolicy::strict_value_pinned(pinned_root, true),
-                &registry,
             )
             .expect("PQ-clean multi-hop route passes under the canary alarm");
         println!(
@@ -2563,6 +2537,24 @@ mod tests {
         assert_eq!(verified.hop_count, 2);
         assert_eq!(verified.cumulative_outflow_bps, 2_500);
         assert!(verified.post_quantum_clean);
+
+        // 1b. Every domain is hub-verified: a policy that requires a proven
+        //     finality check refuses the same route (directive T11).
+        let zk_only = UniversalRoutePolicy {
+            require_zk_verified: true,
+            ..UniversalRoutePolicy::strict_value_pinned(pinned_root, true)
+        };
+        let refused = client.verify_multi_hop_light_route(
+            &checkpoint,
+            &state_body,
+            &global_header,
+            &pq_route,
+            &zk_only,
+        );
+        assert!(
+            matches!(&refused, Err(LightClientError::VerificationFailed(m)) if m.contains("hub-verified")),
+            "a hub-verified domain passed a policy that requires ZkVerified: {refused:?}"
+        );
 
         // 2. Classical hop (EthereumSync domain 4, pq_attested = false) succeeds in
         //    peacetime (`strict_value(false)`) with `post_quantum_clean == false`,
@@ -2598,7 +2590,6 @@ mod tests {
                 &global_header,
                 &mixed_route,
                 &UniversalRoutePolicy::strict_value_pinned(pinned_root, false),
-                &registry,
             )
             .expect("mixed route passes when the canary alarm is inactive");
         assert!(!peacetime.post_quantum_clean);
@@ -2609,7 +2600,6 @@ mod tests {
                 &global_header,
                 &mixed_route,
                 &UniversalRoutePolicy::strict_value_pinned(pinned_root, true),
-                &registry,
             )
             .expect_err("the canary alarm must reject a non-PQ hop fail-closed");
         assert!(alarm_err.to_string().contains("canary alarm"));
@@ -2626,7 +2616,6 @@ mod tests {
                 &global_header,
                 &over_cap,
                 &UniversalRoutePolicy::strict_value_pinned(pinned_root, false),
-                &registry,
             )
             .is_err());
 
@@ -2642,7 +2631,6 @@ mod tests {
                 &global_header,
                 &forged_leaf,
                 &UniversalRoutePolicy::strict_value_pinned(pinned_root, false),
-                &registry,
             )
             .is_err());
 
@@ -2678,7 +2666,6 @@ mod tests {
                 &global_header,
                 &cycle_route,
                 &UniversalRoutePolicy::strict_value_pinned(pinned_root, false),
-                &registry,
             )
             .is_err());
 
@@ -2693,7 +2680,6 @@ mod tests {
                 &global_header,
                 &foreign_hub,
                 &UniversalRoutePolicy::strict_value_pinned(pinned_root, false),
-                &registry,
             )
             .expect_err("a foreign hub id must be refused against the verified header");
         assert!(foreign_err.to_string().contains("verified chain id"));
@@ -2709,7 +2695,6 @@ mod tests {
                 &global_header,
                 &forged_program,
                 &UniversalRoutePolicy::strict_value_pinned(pinned_root, false),
-                &registry,
             )
             .expect_err("a non-canonical program hash must be refused");
         assert!(program_err.to_string().contains("canonical circuit"));
@@ -2722,7 +2707,6 @@ mod tests {
                 &global_header,
                 &pq_route,
                 &UniversalRoutePolicy::strict_value(false),
-                &registry,
             )
             .expect_err("an unanchored header with unpinned policy must fail closed");
         assert!(unpinned_err.to_string().contains("no trusted domains root"));
@@ -2738,7 +2722,6 @@ mod tests {
                 &global_header,
                 &pq_route,
                 &UniversalRoutePolicy::strict_value_pinned(wrong_root, false),
-                &registry,
             )
             .expect_err("a mismatched pinned root must refuse the route");
         assert!(wrong_root_err.to_string().contains("pinned trusted root"));
@@ -2766,9 +2749,6 @@ mod tests {
             expected_settlement_epoch,
             anchored_hub_root,
             &all_six,
-            &agg_ctx,
-            99,
-            &registry,
         )
         .expect("anchored ULP-1 prove succeeds");
         let mut anchored_pq_route = pq_route;
@@ -2781,7 +2761,6 @@ mod tests {
                 &anchored_header,
                 &anchored_pq_route,
                 &UniversalRoutePolicy::strict_value(true),
-                &registry,
             )
             .expect("header-anchored strict_value route succeeds under the canary alarm");
         assert_eq!(verified_anchored.origin_domain, 1);
@@ -2796,7 +2775,6 @@ mod tests {
                 &anchored_header,
                 &anchored_pq_route,
                 &UniversalRoutePolicy::strict_value_pinned(wrong_root, false),
-                &registry,
             )
             .expect_err("conflicting policy pin must fail closed against header ulp_domains_root");
         assert!(matches!(
@@ -2815,7 +2793,6 @@ mod tests {
                 &anchored_header,
                 &bad_route,
                 &UniversalRoutePolicy::strict_value(false),
-                &registry,
             )
             .expect_err("a non-advancing snapshot height must fail closed");
         assert!(
@@ -2863,7 +2840,7 @@ mod tests {
         state
             .settlement
             .domains
-            .restore_persisted(dom)
+            .register(dom)
             .expect("register domain");
         let mut facts = CryptoFacts::new();
         facts.record(ObservedScheme::Proof(AssumptionClass::Hash));

@@ -39,8 +39,6 @@ impl std::fmt::Display for RoleId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match *self {
             roles::VALIDATOR => write!(f, "validator"),
-            // MASTER_VERIFIER is a documented alias of VERIFIER (both RoleId(2)),
-            // So a second arm for it would be unreachable. One arm covers both.
             roles::VERIFIER => write!(f, "master_verifier"),
             roles::RELAYER => write!(f, "relayer"),
             roles::PROVER => write!(f, "prover"),
@@ -59,18 +57,15 @@ impl std::fmt::Display for RoleId {
 ///
 /// Unified stake-based registry for v1 - master verifiers (education domain),
 /// `SocialFi` content validator, relayer, supply-chain attester all share the
-/// Same primitive. `RoleIds` 1-8 are pinned from budzero/verifier-registry crate
-/// For consistency; 9 is new for `SocialFi` content validator.
+/// Same primitive. The numbers are part of the state and never change.
 pub mod roles {
     use super::RoleId;
 
     /// Consensus block-producing validator (PoW/PoS/BFT domains).
     pub const VALIDATOR: RoleId = RoleId(1);
-    /// Settlement / proof verifier (generic).
+    /// Settlement / proof verifier; the education domain's master verifiers
+    /// hold the same role.
     pub const VERIFIER: RoleId = RoleId(2);
-    /// Education domain master verifier - alias to VERIFIER (`RoleId` 2), same primitive,
-    /// Distinct semantic label matrix. Preserves `AI_OPERATOR`=8.
-    pub const MASTER_VERIFIER: RoleId = RoleId(2);
     /// Cross-domain message relayer (permissionless).
     pub const RELAYER: RoleId = RoleId(3);
     /// ZK proof producer (`BudZKVM` prover). Registration is OPTIONAL, proof
@@ -129,7 +124,7 @@ mod tests {
     #[test]
     fn well_known_roles_render_names() {
         assert_eq!(format!("{}", roles::VALIDATOR), "validator");
-        assert_eq!(format!("{}", roles::MASTER_VERIFIER), "master_verifier");
+        assert_eq!(format!("{}", roles::VERIFIER), "master_verifier");
         assert_eq!(format!("{}", roles::RELAYER), "relayer");
         assert_eq!(format!("{}", roles::PROVER), "prover");
         assert_eq!(format!("{}", roles::AI_VERIFIER), "ai_verifier");
@@ -157,12 +152,6 @@ mod tests {
     #[test]
     fn ai_operator_role_id_value_is_8() {
         assert_eq!(roles::AI_OPERATOR.value(), 8);
-    }
-
-    #[test]
-    fn master_verifier_and_verifier_share_role_id() {
-        assert_eq!(roles::MASTER_VERIFIER, roles::VERIFIER);
-        assert_eq!(roles::MASTER_VERIFIER.value(), 2);
     }
 
     #[test]

@@ -211,6 +211,15 @@ impl DedupIndex {
         self.map.iter()
     }
 
+    /// The contents of one basket, each with the first object that holds it.
+    #[must_use]
+    pub fn basket(&self, prefix: DigestPrefix) -> Vec<([u8; 32], ObjectKey)> {
+        self.map
+            .range(prefix.range())
+            .filter_map(|(digest, row)| Some((*digest, *row.first()?)))
+            .collect()
+    }
+
     /// The candidates claiming `digest`, in canonical order. A filter "no"
     /// answers without the lookup; a "maybe" always consults the exact index.
     #[must_use]
@@ -227,7 +236,11 @@ impl DedupIndex {
     /// quality rule that decides an eviction.
     pub fn admit(&mut self, digest: [u8; 32], key: ObjectKey) -> bool {
         if self.filter.keys() >= self.filter.expected() {
-            self.rebuild(self.filter.expected().saturating_mul(2).max(1));
+            // Sized by what stands, not by all that ever stood: the filter
+            // counts insertions, and an index whose rows come and go would
+            // otherwise double it for ever.
+            let standing = u64::try_from(self.map.len()).unwrap_or(u64::MAX);
+            self.rebuild(standing.saturating_mul(2).max(DEFAULT_EXPECTED));
         }
         let row = self.map.entry(digest).or_default();
         match row.binary_search(&key) {
@@ -299,6 +312,35 @@ impl DedupIndex {
     }
 }
 
+/// The first 20 bits of a content digest: about a million baskets, so the
+/// one who asks for a basket has named no file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DigestPrefix([u8; 3]);
+
+impl DigestPrefix {
+    /// Reads five hex digits.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        if text.len() != 5 {
+            return None;
+        }
+        let mut out = [0; 3];
+        hex::decode_to_slice(format!("{text}0"), &mut out).ok()?;
+        Some(Self(out))
+    }
+
+    /// The lowest and the highest digest of the basket.
+    #[must_use]
+    pub fn range(self) -> std::ops::RangeInclusive<[u8; 32]> {
+        let [a, b, c] = self.0;
+        let (mut low, mut high) = ([0; 32], [0xff; 32]);
+        if let (Some(from), Some(to)) = (low.first_chunk_mut(), high.first_chunk_mut()) {
+            (*from, *to) = ([a, b, c], [a, b, c | 0x0f]);
+        }
+        low..=high
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,6 +377,22 @@ mod tests {
         // Removal drops the mapping even if the filter keeps its bits.
         assert!(index.remove_candidate(&key(1), &[1u8; 32]));
         assert!(index.candidates(&key(1)).is_empty());
+    }
+
+    #[test]
+    fn rows_that_come_and_go_do_not_grow_the_filter() {
+        let mut index = DedupIndex::default();
+        for n in 0..20 * DEFAULT_EXPECTED {
+            assert!(index.admit(key(n), [1u8; 32]));
+            assert!(index.remove_candidate(&key(n), &[1u8; 32]));
+        }
+        assert_eq!(index.filter.expected(), DEFAULT_EXPECTED);
+        // One that keeps its rows still grows, and still finds each of them.
+        for n in 0..4 * DEFAULT_EXPECTED {
+            assert!(index.admit(key(n), [2u8; 32]));
+        }
+        assert!(index.filter.expected() > 2 * DEFAULT_EXPECTED);
+        assert!((0..4 * DEFAULT_EXPECTED).all(|n| index.candidates(&key(n)) == [[2u8; 32]]));
     }
 
     #[test]
@@ -425,5 +483,37 @@ mod tests {
         assert_eq!(a.words, b.words);
         // And the mixer has no floating point state to diverge.
         assert_eq!(mix(0), 0);
+    }
+
+    #[test]
+    fn a_basket_holds_what_shares_twenty_bits() {
+        let mut index = DedupIndex::default();
+        for (digest, key) in [
+            ([0xab; 32], 1u8),
+            ([0xac; 32], 2),
+            (
+                {
+                    let mut d = [0; 32];
+                    (d[0], d[1], d[2]) = (0xab, 0xab, 0xa0);
+                    d
+                },
+                3,
+            ),
+            (
+                {
+                    let mut d = [0; 32];
+                    (d[0], d[1], d[2]) = (0xab, 0xab, 0xb0);
+                    d
+                },
+                4,
+            ),
+        ] {
+            assert!(index.admit(digest, [key; 32]));
+        }
+        let basket = index.basket(DigestPrefix::parse("ababa").unwrap());
+        let keys: Vec<u8> = basket.iter().map(|(_, k)| k[0]).collect();
+        assert_eq!(keys, [3, 1]);
+        assert!(DigestPrefix::parse("abab").is_none());
+        assert!(DigestPrefix::parse("ababg").is_none());
     }
 }

@@ -1,7 +1,10 @@
+pub mod block_proof;
 pub mod budzero_ee;
 pub mod coordinator;
 pub mod ee;
 pub mod executor;
+pub mod lanes;
 pub mod proof_verifier;
+pub(crate) mod sealed;
 pub mod uer;
 pub mod zkvm;

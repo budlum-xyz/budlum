@@ -101,7 +101,7 @@ pub fn verify_hotstuff_timeout_certificate(
             rule: "HotStuff TC declared max_high_qc_view mismatches signed votes".into(),
         });
     }
-    if signed_stake.saturating_mul(3) <= total_stake.saturating_mul(2) {
+    if !crate::consensus::quorum_math::has_strict_two_thirds(signed_stake, total_stake) {
         return Err(AdapterError::ConsensusRule {
             rule: "HotStuff TC signed stake does not exceed strict 2/3".into(),
         });

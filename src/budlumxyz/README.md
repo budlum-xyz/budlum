@@ -8,9 +8,9 @@ here.
 
 - **Maturity:** a skeleton. The registration and resolve types exist; the
   economy and governance come after mainnet.
-- **Code location:** `src/budlumxyz/`, with `mod.rs` (`BudlumxyzRegistry`) and
+- **Code location:** this directory, with `mod.rs` (`BudlumxyzRegistry`) and
   `types.rs` (`AppRecord`).
-- **Test count:** 10, all in `src/budlumxyz/mod.rs`.
+- **Test count:** 10, all in its `mod.rs`.
 
   Note: an earlier version of this file said "0 tests; behaviour is covered
   indirectly in the parent tests through the `MarketplaceRegistry` pattern".

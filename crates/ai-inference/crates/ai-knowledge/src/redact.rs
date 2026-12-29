@@ -30,6 +30,25 @@ const SECRET_KEYWORDS: &[&str] = &[
     "wallet_key",
 ];
 
+/// Names of two words, written without a separator so that `private key`,
+/// `private_key`, `private-key` and `privateKey` are the same name.
+const TWO_WORD_KEYS: &[&str] = &[
+    "apikey",
+    "accesskey",
+    "privatekey",
+    "secretkey",
+    "signingkey",
+    "walletkey",
+    "seedphrase",
+    "recoveryphrase",
+    "secretphrase",
+    "backupphrase",
+];
+
+/// Names whose value is a run of words: masking the first one leaves the rest
+/// of the phrase on the line.
+const PHRASE_KEYWORDS: &[&str] = &["mnemonic", "seed", "phrase"];
+
 /// Whole key names that contain a secret keyword only by accident. They are
 /// matched exactly, so `author_token` or `authorization` still count as secret.
 ///
@@ -42,7 +61,10 @@ const BENIGN_KEYS: &[&str] = &["author", "authors", "max_tokens", "tokenizer", "
 
 /// Does a key name carry one of the secret keywords?
 fn is_secret_key(key: &str) -> bool {
-    if key.contains("<SECRET") {
+    // The mask names itself, not what stands under it.
+    let key = strip_redaction_tokens(key);
+    // The colon inside the mask itself is not a separator.
+    if key.trim_end().ends_with("<SECRET") {
         return false;
     }
     let key_norm = key.to_lowercase().replace('-', "_");
@@ -51,7 +73,27 @@ fn is_secret_key(key: &str) -> bool {
     if BENIGN_KEYS.contains(&bare) {
         return false;
     }
-    SECRET_KEYWORDS.iter().any(|kw| key_norm.contains(kw))
+    if SECRET_KEYWORDS.iter().any(|kw| key_norm.contains(kw)) {
+        return true;
+    }
+    let joined: String = bare
+        .chars()
+        .filter(|c| *c != '_' && !c.is_whitespace())
+        .collect();
+    TWO_WORD_KEYS.iter().any(|name| joined.contains(name))
+}
+
+/// Whether the label of a table row says that the cell beside it holds a
+/// secret: the label ends in a secret's name. A label that only starts with
+/// one (`TokenFactory`) names something else.
+pub(crate) fn is_secret_label(label: &str) -> bool {
+    let joined: String = label
+        .to_lowercase()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    let mut names = SECRET_KEYWORDS.iter().chain(TWO_WORD_KEYS);
+    names.any(|name| joined.ends_with(&name.replace('_', "")))
 }
 
 fn is_generic_sk_key(v: &str) -> bool {
@@ -63,14 +105,15 @@ fn is_generic_sk_key(v: &str) -> bool {
 
 fn is_aws_access_key(v: &str) -> bool {
     v.len() == 20
-        && v.starts_with("AKIA")
+        && (v.starts_with("AKIA") || v.starts_with("ASIA"))
         && v.bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
 fn is_github_token(v: &str) -> bool {
     v.len() >= 22
-        && (v.starts_with("ghp_")
+        && (v.starts_with("github_pat_")
+            || v.starts_with("ghp_")
             || v.starts_with("gho_")
             || v.starts_with("ghu_")
             || v.starts_with("ghs_")
@@ -84,7 +127,18 @@ fn is_slack_token(v: &str) -> bool {
             || v.starts_with("xoxa-")
             || v.starts_with("xoxp-")
             || v.starts_with("xoxr-")
-            || v.starts_with("xoxs-"))
+            || v.starts_with("xoxs-")
+            || v.starts_with("xapp-"))
+}
+
+/// Access tokens of package registries and code hosts, by their prefix.
+fn is_registry_token(v: &str) -> bool {
+    v.len() >= 24
+        && ["glpat-", "npm_", "hf_", "pypi-", "dckr_pat_", "whsec_"]
+            .iter()
+            .any(|prefix| v.starts_with(prefix))
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn is_jwt(v: &str) -> bool {
@@ -167,6 +221,7 @@ const VALUE_PATTERNS: &[(&str, ValuePredicate)] = &[
     ("aws_access_key", is_aws_access_key),
     ("github_token", is_github_token),
     ("slack_token", is_slack_token),
+    ("registry_token", is_registry_token),
     ("jwt", is_jwt),
     ("jwt_like_token", is_bearer_jwt_like),
 ];
@@ -225,25 +280,29 @@ impl RedactionResult {
     }
 }
 
-/// Position of the first `:` or `=` outside double quotes. A backslash
-/// escapes the next character. A lone apostrophe does not open a quote: it is
-/// ordinary prose far more often than a string delimiter.
-fn find_separator(s: &str) -> Option<usize> {
-    let mut in_quote = false;
-    let mut escaped = false;
-    for (i, c) in s.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match c {
-            '\\' => escaped = true,
-            '"' => in_quote = !in_quote,
-            ':' | '=' if !in_quote => return Some(i),
-            _ => {}
-        }
-    }
-    None
+/// Characters that close a group or end a sentence: text made of them alone
+/// is not a continuation of a value.
+const CLOSERS: &[char] = &[
+    ',', ';', ')', '}', ']', '&', '{', '"', '\'', '`', '.', '>', '/', '\\', ' ', '\t',
+];
+
+/// Names of a field whose value is itself a name (`name: DB_PASSWORD`), and of
+/// the field beside it that holds the value.
+const NAME_FIELDS: &[&str] = &["name", "key", "id", "field"];
+const VALUE_FIELDS: &[&str] = &["value", "val", "default", "content", "stringvalue"];
+
+/// What a line leaves open for the lines below it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Open {
+    /// `key: |`: every deeper line is the secret.
+    Block { indent: usize },
+    /// `key:` with nothing after it: a deeper line that is no pair of its own
+    /// is the secret.
+    Nested { indent: usize },
+    /// `key: [`: everything up to the bracket that closes it.
+    Brackets { depth: usize },
+    /// `key: """`: everything up to the same mark.
+    Text(&'static str),
 }
 
 /// Offset of the closing quote `q` in `body` (a backslash escapes).
@@ -261,98 +320,408 @@ fn find_closing_quote(body: &str, q: char) -> Option<usize> {
     None
 }
 
-/// Mask the confidential field of every `key: value` / `key = value` pair on
-/// the line. If the key name contains one of the secret keywords, the value is
-/// replaced with the mask. A line may hold several pairs (compact JSON).
-fn redact_key_value(line: &str, report: &mut RedactionReport) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut start = 0;
-    while let Some(rel) = find_separator(&line[start..]) {
-        let pos = start + rel;
-        let head = &line[start..pos];
-        // The key is the identifier immediately before the separator.
-        let key_seg = head
-            .rfind([',', ';', '{', '[', '?', '&'])
-            .map_or(head, |i| &head[i + 1..])
-            .trim();
-        let key = if key_seg.ends_with('"') || key_seg.ends_with('\'') {
-            key_seg
-        } else {
-            key_seg.rsplit_once([' ', '\t']).map_or(key_seg, |(_, k)| k)
-        };
-        out.push_str(head);
-        out.push_str(&line[pos..=pos]);
-        start = pos + 1;
-        if !is_secret_key(key.trim()) {
-            continue;
-        }
-
-        let after = &line[start..];
-        let trimmed = after.trim_start();
-        let lead_ws = &after[..after.len() - trimmed.len()];
-        let quote = trimmed.chars().next().filter(|c| *c == '"' || *c == '\'');
-        let q = quote.map(String::from).unwrap_or_default();
-        let body = quote.map_or(trimmed, |_| &trimmed[1..]);
-
-        // A quoted value that closes ends there; the rest of the line may hold more pairs.
-        if let Some(close) = quote.and_then(|c| find_closing_quote(body, c)) {
-            let value = &body[..close];
-            out.push_str(lead_ws);
-            out.push_str(&q);
-            if value.is_empty() || value == REDACTION_TOKEN {
-                out.push_str(value);
-            } else {
-                report.add("key_value");
-                out.push_str(REDACTION_TOKEN);
+/// Offset just past the bracket that brings `depth` to zero, or the depth
+/// left at the end of the text. Brackets inside a closed quote do not count.
+fn close_brackets(body: &str, open: char, close: char, mut depth: usize) -> Result<usize, usize> {
+    let mut at = 0;
+    while let Some(c) = body[at..].chars().next() {
+        at += c.len_utf8();
+        if c == '"' || c == '\'' {
+            if let Some(end) = find_closing_quote(&body[at..], c) {
+                at += end + 1;
             }
-            out.push_str(&q);
-            start += lead_ws.len() + 1 + close + 1;
-            continue;
+        } else if c == open {
+            depth += 1;
+        } else if c == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Ok(at);
+            }
         }
+    }
+    Err(depth)
+}
 
-        // HTTP authorization scheme prefix (`Authorization: Bearer <token>`,
-        // `Basic <cred>`, `Token <tok>`, `ApiKey <key>`): preserve the scheme
-        // keyword and mask the credential token that follows it.
-        if quote.is_none() {
-            if let Some((scheme_part, rest_tok)) = split_http_auth_scheme(body) {
-                let tok_end = rest_tok
-                    .char_indices()
-                    .find(|(_, c)| matches!(c, ',' | ';' | ')' | '}' | ']' | '&' | ' ' | '\t'))
-                    .map_or(rest_tok.len(), |(i, _)| i);
-                let cred = &rest_tok[..tok_end];
-                out.push_str(lead_ws);
-                out.push_str(scheme_part);
-                if cred.is_empty() || cred.starts_with(REDACTION_TOKEN) {
-                    out.push_str(cred);
-                } else {
-                    report.add("key_value");
-                    out.push_str(REDACTION_TOKEN);
-                }
-                start += lead_ws.len() + scheme_part.len() + tok_end;
+/// Where an unquoted value ends in `body`.
+///
+/// White space ends it, unless the value is a phrase, and so does the double
+/// quote that encloses the whole pair (`"X-Token: abc"`). A delimiter ends it
+/// only when no part of the value can follow: a password may hold a bracket or
+/// a comma, and cutting there would keep its tail.
+fn unquoted_end(body: &str, is_phrase: bool, enclosed: bool) -> usize {
+    let mut at = 0;
+    while let Some(c) = body[at..].chars().next() {
+        let after = at + c.len_utf8();
+        match c {
+            '\\' => {
+                at = after + body[after..].chars().next().map_or(0, char::len_utf8);
                 continue;
             }
+            '"' if enclosed => return at,
+            '"' | '\'' => {
+                if let Some(end) = find_closing_quote(&body[after..], c) {
+                    at = after + end + 1;
+                    continue;
+                }
+            }
+            ' ' | '\t' if !is_phrase => return at,
+            ',' | ';' | ')' | '}' | ']' | '&' => {
+                let rest = &body[after..];
+                let rest = if is_phrase {
+                    let stop = rest.find([',', ';', '&']).unwrap_or(rest.len());
+                    if rest[..stop].trim_matches(CLOSERS).is_empty() {
+                        rest
+                    } else {
+                        &rest[..stop]
+                    }
+                } else {
+                    rest.split([' ', '\t']).next().unwrap_or_default()
+                };
+                if rest.trim_matches(CLOSERS).is_empty() || rest.contains([':', '=']) {
+                    return at;
+                }
+            }
+            _ => {}
         }
+        at = after;
+    }
+    at
+}
 
-        // Otherwise the value runs until the next unquoted field delimiter
-        // (comma, semicolon, closing bracket, query `&`, or whitespace), and
-        // scanning continues across the rest of the line.
-        let value_end = body
-            .char_indices()
-            .find(|(_, c)| matches!(c, ',' | ';' | ')' | '}' | ']' | '&' | ' ' | '\t'))
-            .map_or(body.len(), |(i, _)| i);
-        let value = &body[..value_end];
-        out.push_str(lead_ws);
-        out.push_str(&q);
+/// Whether a quoted string follows that is not itself the name of a pair.
+fn quoted_value_follows(text: &str) -> bool {
+    text.trim_start().strip_prefix('"').is_some_and(|body| {
+        let rest = find_closing_quote(body, '"').map_or("", |i| &body[i + 1..]);
+        !rest.trim_start().starts_with(':')
+    })
+}
+
+/// The names the text before a separator may give its value: the identifier
+/// next to the separator, and for `tokens["a"]` the indexed one.
+fn names_a_secret(head: &str) -> (bool, String) {
+    // `!=`, `+=`, `??=` and an optional field's `?:` belong to the operator.
+    let head = head.trim_end().trim_end_matches([
+        '!', '+', '?', '<', '>', '|', '&', '-', '*', '/', '%', '^', '~', ' ',
+    ]);
+    let key_seg = head
+        .rfind([',', ';', '{', '[', '(', '?', '&'])
+        .map_or(head, |i| &head[i + 1..])
+        .trim();
+    let last_word = |segment: &str| -> String {
+        let quoted = segment.ends_with(['"', '\'', '`']);
+        let word = if quoted {
+            segment
+        } else {
+            segment.rsplit_once([' ', '\t']).map_or(segment, |(_, k)| k)
+        };
+        word.trim().to_string()
+    };
+    let key = last_word(key_seg);
+    // `seed phrase: ...`: the last word alone does not name a secret.
+    let mut words = key_seg.split_whitespace().rev();
+    let two_words = match (words.next(), words.next()) {
+        (Some(last), Some(first)) => format!("{first}{last}").to_lowercase(),
+        _ => String::new(),
+    };
+    let two_words = two_words.trim_matches(|c| matches!(c, '"' | '\'' | '`' | '\\'));
+    let indexed = head
+        .strip_suffix(']')
+        .and_then(|h| h.rfind('['))
+        .is_some_and(|i| is_secret_key(&last_word(&head[..i])));
+    let secret =
+        indexed || is_secret_key(&key) || TWO_WORD_KEYS.iter().any(|n| two_words.ends_with(n));
+    (secret, key.to_lowercase())
+}
+
+/// The scanner of one line. `named` says that a name field announced a secret
+/// whose value field has not come yet; it lives one line longer than its line.
+struct PairScan<'a> {
+    line: &'a str,
+    out: String,
+    start: usize,
+    /// Whether `start` lies inside a double-quoted string.
+    in_quote: bool,
+    /// Whether the double quotes of the line come in pairs.
+    paired: bool,
+    /// The last pair was `secret: word`: the word may be a type and the value
+    /// come after an `=`.
+    typed: bool,
+    named: bool,
+    /// The announcing name stands on this line, not on the one before.
+    named_here: bool,
+    open: Option<Open>,
+}
+
+impl<'a> PairScan<'a> {
+    fn new(line: &'a str, named: bool) -> Self {
+        let mut quotes = 0usize;
+        let mut rest = line;
+        while let Some(i) = find_closing_quote(rest, '"') {
+            quotes += 1;
+            rest = &rest[i + 1..];
+        }
+        Self {
+            line,
+            out: String::with_capacity(line.len()),
+            start: 0,
+            in_quote: false,
+            paired: quotes % 2 == 0,
+            typed: false,
+            named,
+            named_here: false,
+            open: None,
+        }
+    }
+
+    /// The next separator from `start`: its first byte and the byte past it.
+    /// `:=`, `=>` and `==` are one. A comma counts after a quoted name that
+    /// a quoted value follows (`header("X-Token", "abc")`). A backslash
+    /// escapes the next character. An apostrophe opens nothing: it is prose
+    /// far more often than a string delimiter.
+    fn separator(&mut self) -> Option<(usize, usize)> {
+        let text = &self.line[self.start..];
+        let mut escaped = false;
+        let mut closed_at = None;
+        for (i, c) in text.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            let at = self.start + i;
+            match c {
+                '\\' => escaped = true,
+                '"' => {
+                    self.in_quote = !self.in_quote;
+                    closed_at = (!self.in_quote).then_some(i + 1);
+                }
+                ':' | '=' => {
+                    let run = text[i..]
+                        .find(|c| !matches!(c, ':' | '=' | '>' | '~'))
+                        .unwrap_or(text.len() - i);
+                    return Some((at, at + run));
+                }
+                ',' if closed_at == Some(i) && quoted_value_follows(&text[i + 1..]) => {
+                    return Some((at, at + 1));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Copy the line up to `to`.
+    fn copy_to(&mut self, to: usize) {
+        self.out.push_str(&self.line[self.start..to]);
+        self.start = to;
+    }
+
+    /// Replace the `len` bytes at `start` with the mask.
+    fn mask(&mut self, len: usize, report: &mut RedactionReport) {
+        let value = &self.line[self.start..self.start + len];
         if value.is_empty() || value == REDACTION_TOKEN {
-            out.push_str(value);
+            self.out.push_str(value);
         } else {
             report.add("key_value");
-            out.push_str(REDACTION_TOKEN);
+            self.out.push_str(REDACTION_TOKEN);
         }
-        out.push_str(&q);
-        start += lead_ws.len() + q.len() + value_end;
+        self.start += len;
     }
-    out.push_str(&line[start..]);
+
+    fn run(&mut self, report: &mut RedactionReport) {
+        while let Some((at, end)) = self.separator() {
+            let head = &self.line[self.start..at];
+            let (named_here, key) = names_a_secret(head);
+            let comma = self.line[at..].starts_with(',');
+            let assigned = self.line[at..].starts_with('=');
+            let bare = key.trim_matches(|c| matches!(c, '"' | '\'' | '`' | '\\' | '-' | '<'));
+            // `api_key: &str = "..."`: the type came first.
+            let after_type = std::mem::take(&mut self.typed)
+                && assigned
+                && head.ends_with([' ', '\t'])
+                && (!head.contains([',', ';']) || head.trim_end().ends_with([']', '>']));
+            let announced = !comma && self.named && VALUE_FIELDS.contains(&bare);
+            let is_name = !comma && NAME_FIELDS.contains(&bare);
+            self.copy_to(end);
+            let text = &self.line[self.start..];
+            let lead = text.len() - text.trim_start().len();
+            if is_name {
+                let value = text[lead..].trim_start_matches(['"', '\'', '\\']);
+                let stop = value
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+                    .unwrap_or(value.len());
+                self.named = is_secret_key(&value[..stop]);
+                self.named_here = true;
+            }
+            if announced {
+                self.named = false;
+            }
+            if !(named_here || after_type || announced) {
+                continue;
+            }
+            self.copy_to(self.start + lead);
+            let is_phrase = PHRASE_KEYWORDS.iter().any(|kw| key.contains(kw));
+            self.value(is_phrase, report);
+            self.typed = !assigned && !comma && self.line[..self.start].ends_with(|c| c != '"');
+        }
+        self.copy_to(self.line.len());
+    }
+
+    /// Mask the value at `start`, which belongs to a secret name.
+    fn value(&mut self, is_phrase: bool, report: &mut RedactionReport) {
+        let body = &self.line[self.start..];
+        // The string around the pair ends here: `"password: "`.
+        if self.in_quote && self.paired && body.starts_with('"') {
+            return;
+        }
+        // An empty format hole.
+        if body.starts_with("{}") {
+            return;
+        }
+        for mark in ["\"\"\"", "'''"] {
+            if let Some(text) = body.strip_prefix(mark) {
+                self.copy_to(self.start + mark.len());
+                match text.find(mark) {
+                    Some(close) => {
+                        self.mask(close, report);
+                        self.copy_to(self.start + mark.len());
+                    }
+                    None => {
+                        self.mask(text.len(), report);
+                        self.open = Some(Open::Text(mark));
+                    }
+                }
+                return;
+            }
+        }
+        // `\"value\"` inside a quoted document.
+        if let Some(text) = body.strip_prefix("\\\"") {
+            self.copy_to(self.start + 2);
+            let close = text
+                .match_indices("\\\"")
+                .map(|(i, _)| i)
+                .find(|i| !text[..*i].ends_with('\\'))
+                .unwrap_or(text.len());
+            self.mask(close, report);
+            self.copy_to((self.start + 2).min(self.line.len()));
+            return;
+        }
+        // A quoted value ends at its quote, or with the line when it has none.
+        if let Some(q) = body
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '"' | '\'' | '`'))
+        {
+            self.copy_to(self.start + 1);
+            let close = find_closing_quote(&body[1..], q);
+            self.mask(close.unwrap_or(body.len() - 1), report);
+            if close.is_some() {
+                self.copy_to(self.start + 1);
+            }
+            return;
+        }
+        for (open, close) in [('[', ']'), ('{', '}')] {
+            if !body.starts_with(open) {
+                continue;
+            }
+            match close_brackets(body, open, close, 0) {
+                Ok(end) => self.mask(end, report),
+                // The members of an object below are judged by their names.
+                Err(_) if open == '{' && body[1..].trim().is_empty() => {}
+                Err(depth) => {
+                    self.copy_to(self.start + 1);
+                    self.mask(body.len() - 1, report);
+                    if open == '[' {
+                        self.open = Some(Open::Brackets { depth });
+                    }
+                }
+            }
+            return;
+        }
+        // `Bearer <token>`: the scheme stays, the credential goes.
+        if let Some((scheme, _)) = split_http_auth_scheme(body) {
+            self.copy_to(self.start + scheme.len());
+        }
+        let end = unquoted_end(&self.line[self.start..], is_phrase, self.in_quote);
+        self.mask(end, report);
+    }
+}
+
+/// Mask the value of every `--name value` option whose name is a secret's.
+fn redact_options(line: &str, report: &mut RedactionReport) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    let mut before = ' ';
+    while let Some(at) = rest.find('-') {
+        let starts = rest[..at].chars().next_back().unwrap_or(before);
+        let option = rest[at..].trim_start_matches('-');
+        let name_len = option
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .unwrap_or(option.len());
+        let name_end = rest.len() - option.len() + name_len;
+        let after = &rest[name_end..];
+        let value = after.trim_start_matches([' ', '\t']);
+        let word_start = starts.is_whitespace() || matches!(starts, '"' | '\'' | '`' | '(');
+        let hit = word_start
+            && name_len > 2
+            && value.len() < after.len()
+            && !value.starts_with(['-', '|', '>', '<', '&', ';', '=', ':'])
+            && is_secret_key(&option[..name_len]);
+        let value_at = rest.len() - value.len();
+        let len = match value.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+            Some(q) => find_closing_quote(&value[1..], q).map_or(value.len(), |i| i + 2),
+            None => value
+                .find([' ', '\t', '"', '\'', '`'])
+                .unwrap_or(value.len()),
+        };
+        if hit && len > 0 {
+            out.push_str(&rest[..value_at]);
+            if value[..len] != *REDACTION_TOKEN {
+                report.add("option");
+            }
+            out.push_str(REDACTION_TOKEN);
+            rest = &rest[value_at + len..];
+            before = 'x';
+        } else {
+            out.push_str(&rest[..name_end]);
+            before = rest[..name_end].chars().next_back().unwrap_or(' ');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Mask the text of every `<name>text</name>` whose name is a secret's.
+fn redact_elements(line: &str, report: &mut RedactionReport) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(at) = rest.find('<') {
+        let tag = &rest[at + 1..];
+        let name_len = tag
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')))
+            .unwrap_or(tag.len());
+        let name = &tag[..name_len];
+        let text_at = tag.find('>').map(|i| at + 1 + i + 1);
+        let text = text_at.and_then(|from| {
+            let len = rest[from..].find(&format!("</{name}"))?;
+            Some((from, len))
+        });
+        match text {
+            Some((from, len)) if name_len > 0 && len > 0 && is_secret_key(name) => {
+                out.push_str(&rest[..from]);
+                if rest[from..from + len] != *REDACTION_TOKEN {
+                    report.add("element");
+                }
+                out.push_str(REDACTION_TOKEN);
+                rest = &rest[from + len..];
+            }
+            _ => {
+                out.push_str(&rest[..=at]);
+                rest = tag;
+            }
+        }
+    }
+    out.push_str(rest);
     out
 }
 
@@ -384,9 +753,24 @@ fn redact_uri_userinfo(line: &str, report: &mut RedactionReport) -> String {
     while let Some(rel) = line[cursor..].find("://") {
         let auth_start = cursor + rel + 3;
         let rest = &line[auth_start..];
-        let auth_len = rest
+        let short = rest
             .find(['/', '?', '#', ' ', '\t', '"', '\''])
             .unwrap_or(rest.len());
+        let whole = rest.find([' ', '\t', '"', '\'']).unwrap_or(rest.len());
+        // A password may hold a raw `/`, `?` or `#`. What follows the colon of
+        // a host is a port: digits only.
+        let port = |s: &str| {
+            s.split_once(':')
+                .map_or(true, |(_, p)| p.bytes().all(|b| b.is_ascii_digit()))
+        };
+        let auth_len = if rest[..short].contains('@') || port(&rest[..short]) {
+            short
+        } else {
+            rest[..whole].rfind('@').map_or(short, |at| {
+                let host = &rest[at..whole];
+                at + host.find(['/', '?', '#']).unwrap_or(host.len())
+            })
+        };
         let authority = &rest[..auth_len];
         if let Some(at_pos) = authority.rfind('@') {
             let userinfo = &authority[..at_pos];
@@ -411,21 +795,32 @@ fn redact_uri_userinfo(line: &str, report: &mut RedactionReport) -> String {
     out
 }
 
-/// Does the line open a PEM private key block?
 /// Width of the leading white space of a line.
 fn indent_of(line: &str) -> usize {
     line.len() - line.trim_start().len()
 }
 
-/// If the line opens a YAML block scalar (`key: |` or `key: >`) under a secret
-/// key, returns the indent of the key line. The block lines that follow hold
-/// the secret.
-fn block_scalar_indent(line: &str) -> Option<usize> {
+/// What a YAML key line under a secret name leaves open: a block scalar
+/// (`key: |`, `key: >`), or nothing yet (`key:`).
+fn opens_below(line: &str) -> Option<Open> {
     let pos = line.find(':')?;
-    if !is_secret_key(&line[..pos]) {
+    let name = line[..pos].trim_start().trim_start_matches("- ").trim();
+    let joined: String = name.to_lowercase().split_whitespace().collect();
+    let two_words = TWO_WORD_KEYS.iter().any(|n| joined.ends_with(n));
+    let indent = indent_of(line);
+    let value = line[pos + 1..].trim();
+    if value.is_empty() {
+        // `if token:` opens code, `token:` a value.
+        let plain = name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c.is_whitespace() || "_-.\"'".contains(c));
+        let one_name = !name.contains(char::is_whitespace) || two_words;
+        return (plain && one_name && (two_words || is_secret_key(name)))
+            .then_some(Open::Nested { indent });
+    }
+    if !(two_words || is_secret_key(&line[..pos])) {
         return None;
     }
-    let value = line[pos + 1..].trim();
     // YAML block scalar headers begin with `|` or `>`, followed by optional
     // chomping (`+`/`-`) and indentation (`1..=9`) indicators, plus an
     // optional trailing `#` comment (`|2`, `>+2`, `|  # keep verbatim`).
@@ -438,7 +833,7 @@ fn block_scalar_indent(line: &str) -> Option<usize> {
     if !chars.all(|c| c == '+' || c == '-' || c.is_ascii_digit()) {
         return None;
     }
-    Some(indent_of(line))
+    Some(Open::Block { indent })
 }
 
 /// Mask the known secret shapes inside a line (word boundaries are preserved).
@@ -484,92 +879,177 @@ fn redact_known_values(line: &str, report: &mut RedactionReport) -> String {
     out
 }
 
-/// Mask the text: preserves code shape and line count.
+/// Mask one line that no open block covers.
+fn redact_line(
+    line: &str,
+    named: &mut bool,
+    report: &mut RedactionReport,
+) -> (String, Option<Open>) {
+    let line = redact_uri_userinfo(line, report);
+    let line = redact_options(&line, report);
+    let line = redact_elements(&line, report);
+    let mut scan = PairScan::new(&line, *named);
+    scan.run(report);
+    // A name waits for its value on its own line and on the next one.
+    *named = scan.named && scan.named_here;
+    let open = scan.open.take();
+    (redact_known_values(&scan.out, report), open)
+}
+
+/// The whole line as one mask behind its indent.
+fn masked_line(line: &str, kind: &str, report: &mut RedactionReport) -> String {
+    let body = line.trim();
+    if body != REDACTION_TOKEN {
+        report.add(kind);
+    }
+    format!("{}{REDACTION_TOKEN}", &line[..indent_of(line)])
+}
+
+/// Mask the text: preserves code shape and line count. The mask itself is
+/// never reported again.
 #[must_use]
 pub fn redact_text(text: &str) -> RedactionResult {
     let mut report = RedactionReport::default();
     let mut lines: Vec<String> = Vec::new();
-    // Indent of the key line of a secret block scalar we are inside.
-    let mut block: Option<usize> = None;
+    let mut open: Option<Open> = None;
+    let mut named = false;
     // The label of the PEM block we are inside, not a flag: only that block's
     // own footer closes it, so an unrelated or injected `-----END ...` line is
     // body text like any other.
     let mut in_pem: Option<String> = None;
     for line in text.lines() {
-        if let Some(label) = in_pem.clone() {
-            let footer = format!("-----END {label}-----");
-            if line.trim_end() == footer {
-                in_pem = None;
+        let before = in_pem.clone();
+        in_pem = pem_after(line, before.clone());
+        if before.is_some() || in_pem.is_some() || pem_header(line).is_some() {
+            // A marker alone on its line stays. A line that shares it with
+            // anything else (key material, a second header) goes whole.
+            let alone = match (&before, &in_pem) {
+                (Some(label), None) => line.trim() == format!("-----END {label}-----"),
+                (None, Some(label)) => line.trim() == format!("-----BEGIN {label}-----"),
+                _ => false,
+            };
+            if alone {
                 lines.push(line.to_string());
             } else {
-                report.add("pem_private_key");
-                lines.push(REDACTION_TOKEN.to_string());
+                lines.push(masked_line(line, "pem_private_key", &mut report));
             }
             continue;
         }
-        if let Some(label) = pem_block_label(line) {
-            // A one-line block (BEGIN and END together) is masked whole.
-            if line.contains("-----END ") {
-                report.add("pem_private_key");
-                lines.push(REDACTION_TOKEN.to_string());
-            } else if line
-                .trim_end()
-                .ends_with(&format!("-----BEGIN {label}-----"))
-            {
-                // The header stands alone: keep it, mask what follows.
-                in_pem = Some(label);
-                lines.push(line.to_string());
-            } else {
-                // Anything else on the header line (key material, a comment
-                // that is really the body, a second header) is masked with the
-                // block: emitting the header verbatim kept whatever shared the
-                // line, which is exactly where a key can hide.
-                report.add("pem_private_key");
-                lines.push(REDACTION_TOKEN.to_string());
-                in_pem = Some(label);
-            }
-            continue;
-        }
-        if let Some(indent) = block {
-            if line.trim().is_empty() {
+        let mut rest = line;
+        let mut kept = String::new();
+        match open.take() {
+            Some(state) if line.trim().is_empty() => {
+                open = Some(state);
                 lines.push(line.to_string());
                 continue;
             }
-            let width = indent_of(line);
-            if width > indent {
-                report.add("block_scalar");
-                lines.push(format!("{}{REDACTION_TOKEN}", &line[..width]));
+            Some(Open::Block { indent }) if indent_of(line) > indent => {
+                open = Some(Open::Block { indent });
+                lines.push(masked_line(line, "block_scalar", &mut report));
                 continue;
             }
+            Some(Open::Nested { indent }) => {
+                let item = line.trim_start().starts_with("- ");
+                let deeper = indent_of(line) > indent || (item && indent_of(line) == indent);
+                if deeper {
+                    open = Some(Open::Nested { indent });
+                    let body = line.trim();
+                    let bare = body.replace(REDACTION_TOKEN, "");
+                    if !bare.contains([':', '=']) && !matches!(body, "{" | "}" | "[" | "]") {
+                        lines.push(masked_line(line, "block_scalar", &mut report));
+                        continue;
+                    }
+                }
+            }
+            Some(Open::Brackets { depth }) => match close_brackets(line, '[', ']', depth) {
+                Ok(end) => {
+                    kept = match line[..end - 1].trim() {
+                        "" => line[..end].to_string(),
+                        _ => masked_line(&line[..end - 1], "bracketed", &mut report) + "]",
+                    };
+                    rest = &line[end..];
+                }
+                Err(depth) => {
+                    open = Some(Open::Brackets { depth });
+                    lines.push(masked_line(line, "bracketed", &mut report));
+                    continue;
+                }
+            },
+            Some(Open::Text(mark)) => match line.find(mark) {
+                Some(end) => {
+                    kept = match line[..end].trim() {
+                        "" => line[..end + mark.len()].to_string(),
+                        _ => masked_line(&line[..end], "quoted_block", &mut report) + mark,
+                    };
+                    rest = &line[end + mark.len()..];
+                }
+                None => {
+                    open = Some(Open::Text(mark));
+                    lines.push(masked_line(line, "quoted_block", &mut report));
+                    continue;
+                }
+            },
+            _ => {}
         }
         // A line that does not nest under the block ends it; the next state
         // comes from this line alone.
-        block = block_scalar_indent(line);
-        let u = redact_uri_userinfo(line, &mut report);
-        let l = redact_key_value(&u, &mut report);
-        lines.push(redact_known_values(&l, &mut report));
+        let (masked, opened) = redact_line(rest, &mut named, &mut report);
+        open = opened.or_else(|| opens_below(rest)).or(open);
+        lines.push(kept + &masked);
+    }
+    let mut masked = lines.join("\n");
+    if text.ends_with('\n') {
+        masked.push('\n');
     }
     RedactionResult {
-        text: lines.join("\n"),
+        text: masked,
         report,
     }
 }
 
-/// The label of a PEM block whose header is on this line.
+/// The first PEM header of a private key in `text`: its label and the offset
+/// just past it.
 ///
-/// `Some("RSA PRIVATE KEY")` for the RSA PEM begin header, so the
-/// footer that closes it can be matched by NAME: any line containing `-----END `
-/// used to close the block, and a stray or deliberately injected footer inside
-/// the body then ended masking early and left the rest of the key in clear.
-fn pem_block_label(line: &str) -> Option<String> {
-    let at = line.find("-----BEGIN ")?;
-    let rest = &line[at + "-----BEGIN ".len()..];
-    let end = rest.find("-----")?;
-    let label = rest[..end].trim();
-    if !label.contains("PRIVATE KEY") {
-        return None;
+/// `RSA PRIVATE KEY` for the RSA header, so the footer that closes the block
+/// can be matched by name: any line containing `-----END ` used to close it,
+/// and a stray or deliberately injected footer inside the body then ended
+/// masking early and left the rest of the key in clear.
+fn pem_header(text: &str) -> Option<(String, usize)> {
+    let mut from = 0;
+    while let Some(at) = text[from..].find("-----BEGIN ") {
+        let label_at = from + at + "-----BEGIN ".len();
+        let end = text[label_at..].find("-----")?;
+        let label = text[label_at..label_at + end].trim();
+        from = label_at + end;
+        if label.contains("PRIVATE KEY") {
+            return Some((label.to_string(), from + 5));
+        }
     }
-    Some(label.to_string())
+    None
+}
+
+/// The private key block still open after `line`, given the one open before.
+/// Markers can share a line: files joined without a line break put the footer
+/// of a certificate and the header of a key on the same one.
+fn pem_after(line: &str, mut open: Option<String>) -> Option<String> {
+    let mut rest = line;
+    loop {
+        match &open {
+            Some(label) => {
+                let footer = format!("-----END {label}-----");
+                let Some(at) = rest.find(&footer) else {
+                    return open;
+                };
+                rest = &rest[at + footer.len()..];
+                open = None;
+            }
+            None => {
+                let (label, end) = pem_header(rest)?;
+                rest = &rest[end..];
+                open = Some(label);
+            }
+        }
+    }
 }
 
 /// Replace every case-insensitive occurrence of `REDACTION_TOKEN` with a space
@@ -617,22 +1097,41 @@ pub fn looks_secretish(value: &str) -> bool {
         })
 }
 
-/// Masks every string below a secret-named key (the whole value, whatever its shape).
-fn mask_all_strings(value: &serde_json::Value) -> serde_json::Value {
+/// A list of this many numbers under a secret name is key material.
+const KEY_BYTES: usize = 8;
+
+/// Whether a number under this name is the secret itself. A count of tokens
+/// or the seed of a random generator is not.
+fn number_is_secret(key: &str) -> bool {
+    let key = key.to_lowercase();
+    [
+        "pass",
+        "pwd",
+        "secret",
+        "private",
+        "privkey",
+        "credential",
+        "mnemonic",
+    ]
+    .iter()
+    .any(|kw| key.contains(kw))
+}
+
+/// Masks every string below a secret-named key (the whole value, whatever its
+/// shape), and the numbers that can be a secret.
+fn mask_all_strings(value: &serde_json::Value, numbers: bool) -> serde_json::Value {
     match value {
-        serde_json::Value::String(s) => {
-            if s.is_empty() || s == REDACTION_TOKEN {
-                serde_json::Value::String(s.clone())
-            } else {
-                serde_json::Value::String(REDACTION_TOKEN.to_string())
-            }
-        }
+        serde_json::Value::String(s) if s.is_empty() => value.clone(),
+        serde_json::Value::String(_) => REDACTION_TOKEN.into(),
+        serde_json::Value::Number(_) if numbers => REDACTION_TOKEN.into(),
         serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.iter().map(mask_all_strings).collect())
+            let numbers = numbers
+                || (items.len() >= KEY_BYTES && items.iter().all(serde_json::Value::is_number));
+            serde_json::Value::Array(items.iter().map(|v| mask_all_strings(v, numbers)).collect())
         }
         serde_json::Value::Object(map) => serde_json::Value::Object(
             map.iter()
-                .map(|(k, v)| (k.clone(), mask_all_strings(v)))
+                .map(|(k, v)| (k.clone(), mask_all_strings(v, numbers)))
                 .collect(),
         ),
         other => other.clone(),
@@ -643,7 +1142,8 @@ fn mask_all_strings(value: &serde_json::Value) -> serde_json::Value {
 /// (rewrites the JSON tree). Cache records and LLM outputs are not written to
 /// disk without passing through this function. A string under a key that names
 /// a secret (`password`, `api_key`, ...) is masked whole, even when its shape is
-/// not a known one.
+/// not a known one, and so is the value beside a name that names one. A key
+/// that is itself a known secret is masked too.
 #[must_use]
 pub fn redact_model_strings(value: &serde_json::Value) -> serde_json::Value {
     match value {
@@ -654,17 +1154,31 @@ pub fn redact_model_strings(value: &serde_json::Value) -> serde_json::Value {
         serde_json::Value::Array(items) => {
             serde_json::Value::Array(items.iter().map(redact_model_strings).collect())
         }
-        serde_json::Value::Object(map) => serde_json::Value::Object(
-            map.iter()
-                .map(|(k, v)| {
-                    if is_secret_key(k) {
-                        (k.clone(), mask_all_strings(v))
-                    } else {
-                        (k.clone(), redact_model_strings(v))
-                    }
-                })
-                .collect(),
-        ),
+        serde_json::Value::Object(map) => {
+            let is_field = |k: &str, fields: &[&str]| fields.contains(&k.to_lowercase().as_str());
+            let named = map
+                .iter()
+                .filter(|(k, _)| is_field(k, NAME_FIELDS))
+                .filter_map(|(_, v)| v.as_str())
+                .any(|name| !name.contains(char::is_whitespace) && is_secret_key(name));
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                let masked = if is_secret_key(k) || (named && is_field(k, VALUE_FIELDS)) {
+                    mask_all_strings(v, number_is_secret(k))
+                } else {
+                    redact_model_strings(v)
+                };
+                let clean = redact_known_values(k, &mut RedactionReport::default());
+                let mut name = clean.clone();
+                let mut copy = 1usize;
+                while out.contains_key(&name) {
+                    copy += 1;
+                    name = format!("{clean}#{copy}");
+                }
+                out.insert(name, masked);
+            }
+            serde_json::Value::Object(out)
+        }
         other => other.clone(),
     }
 }
@@ -672,6 +1186,65 @@ pub fn redact_model_strings(value: &serde_json::Value) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_whole_phrase_is_masked_not_its_first_word() {
+        for line in [
+            "mnemonic: abandon ability able about above absent",
+            "MNEMONIC=abandon ability able about above absent",
+            "wallet_seed = abandon ability able about above absent",
+            "seed phrase: abandon ability able about above absent",
+            "my recovery phrase: abandon ability able about above absent",
+            "passphrase: \"abandon ability able about above absent",
+            "password: 'abandon ability able about above absent",
+        ] {
+            let out = redact_text(line);
+            for word in ["abandon", "ability", "absent"] {
+                assert!(!out.text().contains(word), "{line} -> {}", out.text());
+            }
+        }
+        // The next field on the line stays readable.
+        let out = redact_text("mnemonic: abandon ability, height: 7");
+        assert_eq!(
+            out.text(),
+            format!("mnemonic: {REDACTION_TOKEN}, height: 7")
+        );
+    }
+
+    #[test]
+    fn a_secret_named_by_two_words_is_masked() {
+        for line in [
+            "private key: 5f1e2d3c",
+            "Secret Key = 5f1e2d3c",
+            "the api key: 5f1e2d3c",
+            "\"signing key\": \"5f1e2d3c\"",
+            "privateKey: 5f1e2d3c",
+            "{\"walletPrivateKey\":\"5f1e2d3c\"}",
+        ] {
+            let out = redact_text(line);
+            assert!(!out.text().contains("5f1e2d3c"), "{line} -> {}", out.text());
+        }
+        let object = serde_json::json!({
+            "privateKey": "5f1e2d3c",
+            "recovery phrase": "abandon ability",
+            "publicKey": "aa",
+        });
+        let clean = redact_model_strings(&object);
+        assert_eq!(clean["privateKey"], REDACTION_TOKEN);
+        assert_eq!(clean["recovery phrase"], REDACTION_TOKEN);
+        assert_eq!(clean["publicKey"], "aa");
+        let pat = format!("use github_pat_{} here", "11ABCDEFG0abcdefghijkl");
+        assert_eq!(
+            redact_text(&pat).text(),
+            format!("use {REDACTION_TOKEN} here")
+        );
+        // A plain key that names no secret is left alone.
+        assert_eq!(
+            redact_text("public key: 5f1e2d3c").text(),
+            "public key: 5f1e2d3c"
+        );
+        assert_eq!(redact_text("sort key: name").text(), "sort key: name");
+    }
 
     #[test]
     fn dotted_names_are_not_token_shaped_but_mixed_tokens_are() {
@@ -1084,5 +1657,229 @@ mod tests {
             "URI userinfo password leaked: {}",
             r_uri.text()
         );
+    }
+
+    /// Every shape a document gives a named secret, with `@` for the secret.
+    const PLACES: &[&str] = &[
+        "password: @",
+        "password = @",
+        "password=\"@\"",
+        "password: '@'",
+        "apiKey := \"@\"",
+        "'password' => '@'",
+        "let api_key: &str = \"@\";",
+        "const TOKENS: [&str; 2] = [\"a\", \"@\"];",
+        "password: Optional[str] = \"@\"",
+        "if password != \"@\" {",
+        "tokens[\"ci\"] = \"@\"",
+        "config['password'] = '@'",
+        "curl -H \"X-Api-Token: @\" https://example.com",
+        "curl -H 'X-Api-Token: @' https://example.com",
+        "curl -H \"Authorization: Bearer @\"",
+        "request.header(\"X-Api-Token\", \"@\")",
+        "body = \"{\\\"user\\\":\\\"bob\\\",\\\"password\\\":\\\"@\\\"}\"",
+        "mysql --password @ -u bob",
+        "mysql --password \"@\" -u bob",
+        "command: [\"mysql\", \"--password\", \"@\"]",
+        "<password>@</password>",
+        "<db:Password type=\"text\">@</db:Password>",
+        "{\"name\":\"DB_PASSWORD\",\"value\":\"@\"}",
+        "- name: DB_PASSWORD\n  value: @",
+        "postgres://bob:@@db.internal:5432/prod",
+        "https://example.com/v1?api_key=@&page=2",
+        "5\" pipe, password: @",
+        "password:\n  @",
+        "\"mnemonic\": [\n  \"abandon\",\n  \"@\"\n]",
+        "tokens:\n- @",
+        "secret = \"\"\"\nline\n@\n\"\"\"",
+        "secret = \"\"\"@\"\"\"",
+        concat!(
+            "-----BEGIN PRIVATE ",
+            "KEY-----\n@\n-----END PRIVATE ",
+            "KEY-----"
+        ),
+        concat!(
+            "-----END CERTIFICATE----------BEGIN PRIVATE ",
+            "KEY-----\n@\n-----END PRIVATE ",
+            "KEY-----"
+        ),
+    ];
+
+    #[test]
+    fn a_named_secret_is_masked_wherever_a_document_puts_it() {
+        for place in PLACES {
+            let before = "height: 7";
+            let doc = format!(
+                "{before}\n{}\nuser: bob",
+                place.replacen('@', "zq7Vault", 1)
+            );
+            let doc = if place.starts_with("postgres") {
+                doc
+            } else {
+                doc.replace('@', "zq7Vault")
+            };
+            let masked = redact_text(&doc);
+            let text = masked.text();
+            assert!(!text.contains("zq7Vault"), "{doc}\n->\n{text}");
+            assert!(masked.report().changed(), "{doc}");
+            // Nothing around it is lost, and a second pass finds nothing.
+            assert!(
+                text.starts_with(before) && text.ends_with("\nuser: bob"),
+                "{text}"
+            );
+            assert_eq!(text.lines().count(), doc.lines().count());
+            let again = redact_text(text);
+            assert_eq!(again.text(), text);
+            assert!(!again.report().changed(), "{text}");
+        }
+    }
+
+    /// A password may hold the characters that end an unquoted value.
+    #[test]
+    fn the_tail_of_a_value_with_a_delimiter_in_it_is_masked() {
+        for secret in [
+            "ab,zq7",
+            "ab;zq7",
+            "ab)zq7",
+            "ab]zq7",
+            "ab&zq7",
+            "ab}zq7",
+            "a\"b\"zq7",
+        ] {
+            for place in ["DB_PASSWORD=@", "password: @", "Authorization: Bearer @"] {
+                let line = place.replace('@', secret);
+                let out = redact_text(&line);
+                assert!(!out.text().contains("zq7"), "{line} -> {}", out.text());
+            }
+        }
+        let uri = redact_text("postgres://bob:p/zq7?#x@db/prod");
+        assert_eq!(
+            uri.text(),
+            format!("postgres://bob:{REDACTION_TOKEN}@db/prod")
+        );
+        let phrase = redact_text("mnemonic: abandon, ability, zq7, height: 7");
+        assert_eq!(
+            phrase.text(),
+            format!("mnemonic: {REDACTION_TOKEN}, height: 7")
+        );
+        // The mask in front of a credential does not vouch for the rest.
+        let smuggled = redact_text(&format!("Authorization: Bearer {REDACTION_TOKEN}zq7"));
+        assert!(!smuggled.text().contains("zq7"));
+    }
+
+    #[test]
+    fn text_that_names_no_secret_keeps_every_byte() {
+        for text in [
+            "println!(\"password: \");",
+            "format!(\"token: {}\", 5)",
+            "https://example.com:8080/path@x",
+            "see http://[::1]:26657/status?height=7",
+            "mysql --host db --port 3306",
+            "a <b>bold</b> word - and a dash",
+            "- name: LOG_LEVEL\n  value: debug",
+            "if token:\n    count += 1",
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
+        ] {
+            let out = redact_text(text);
+            assert_eq!(out.text(), text);
+            assert!(!out.report().changed(), "{text}");
+        }
+    }
+
+    #[test]
+    fn numbers_and_names_of_a_structured_secret_are_masked() {
+        let token = format!("ghp_{}", "abcdefghijklmnopqrstuvwxyz123456");
+        let value = serde_json::json!({
+            "private_key": [201, 202, 203, 204, 205, 206, 207, 208],
+            "password": 918_273,
+            "prompt_tokens": 120,
+            "seed": 42,
+            "owners": { token.clone(): "bob" },
+            "env": [{"name": "DB_PASSWORD", "value": "zq7Vault"}, {"name": "LEVEL", "value": "debug"}],
+        });
+        let out = redact_model_strings(&value);
+        let text = out.to_string();
+        for leak in ["203", "918273", "zq7Vault", token.as_str()] {
+            assert!(!text.contains(leak), "{leak} in {text}");
+        }
+        assert_eq!(out["prompt_tokens"], 120);
+        assert_eq!(out["seed"], 42);
+        assert_eq!(out["env"][1]["value"], "debug");
+        assert_eq!(redact_model_strings(&out), out);
+    }
+
+    /// Text put together at random: no panic and no lost line, also when the
+    /// masked text is masked again.
+    #[test]
+    fn masking_random_text_never_fails() {
+        let parts = [
+            "password",
+            "token",
+            "name",
+            "value",
+            "seed",
+            "x",
+            "\u{011f}",
+            "7",
+            " ",
+            " ",
+            "\t",
+            ":",
+            "=",
+            ":",
+            "=",
+            ",",
+            ";",
+            "\"",
+            "\"",
+            "'",
+            "`",
+            "\\",
+            "[",
+            "]",
+            "{",
+            "}",
+            "(",
+            ")",
+            "<",
+            ">",
+            "</",
+            "-",
+            "--",
+            "&",
+            "?",
+            "://",
+            "@",
+            "/",
+            "#",
+            "|",
+            "\n",
+            "\n  ",
+            "\n- ",
+            "\"\"\"",
+            "Bearer ",
+            concat!("-----BEGIN PRIVATE ", "KEY-----"),
+            concat!("-----END PRIVATE ", "KEY-----"),
+            REDACTION_TOKEN,
+        ];
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for round in 0..60_000 {
+            let mut text = String::new();
+            for _ in 0..(round % 24) + 1 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                text.push_str(parts[(state >> 20) as usize % parts.len()]);
+            }
+            let once = redact_text(&text);
+            let twice = redact_text(once.text());
+            for masked in [once, twice] {
+                assert_eq!(
+                    masked.text().lines().count(),
+                    text.lines().count(),
+                    "{text:?}"
+                );
+            }
+        }
     }
 }

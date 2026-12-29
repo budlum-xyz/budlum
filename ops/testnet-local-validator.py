@@ -55,21 +55,32 @@ def write_seat_config(seat: str, bootnodes: list[str]) -> Path:
     return node_toml
 
 
-def seat_work_key(seat: str) -> Path | None:
-    """The seat's work-lane key, copied out of the read-only ceremony volume.
+def seat_key(seat: str, lane: str) -> Path | None:
+    """The seat's key of ``lane``, copied out of the read-only ceremony volume.
 
-    The node writes the sign-once leaf counter beside the key file before
-    every LMS signature, so the key has to live on the seat's own volume.
+    The node writes the leaf it is about to spend beside the key file before
+    every lane signature, so the key has to live on the seat's own volume.
     The copy is made once: a restart keeps the counter it already advanced.
+    The leaf rows beside the key come along, or the seat would hash its whole
+    key tree again. They go first: the key marks a finished copy.
     """
-    source = CEREMONY_DIR / f"work{seat}.key"
+    source = CEREMONY_DIR / f"{lane}{seat}.key"
     if not source.exists():
         return None
-    target = DATA_DIR / f"validator{seat}/work.key"
+    target = DATA_DIR / f"validator{seat}/{lane}.key"
     target.parent.mkdir(parents=True, exist_ok=True)
     if not target.exists():
-        shutil.copyfile(source, target)
-        target.chmod(0o600)
+        for rows in sorted(CEREMONY_DIR.glob(f"{source.name}.*.leaves")):
+            shutil.copyfile(rows, target.parent / rows.name.replace(source.name, target.name, 1))
+        copy = target.with_name(f"{lane}.key.copy")
+        # Closed to others from its first byte on, not after the last one.
+        copy.unlink(missing_ok=True)
+        handle = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(handle, "wb") as out:
+            out.write(source.read_bytes())
+            out.flush()
+            os.fsync(out.fileno())
+        copy.replace(target)
     return target
 
 
@@ -85,7 +96,10 @@ def start_seat(
     node_file = write_seat_config(seat, bootnodes)
     seat_db = DATA_DIR / f"validator{seat}/db"
     env = dict(os.environ)
-    work_key = seat_work_key(seat)
+    stake_key = seat_key(seat, "validator")
+    if stake_key is None:
+        raise FileNotFoundError(f"the ceremony made no validator{seat}.key")
+    work_key = seat_key(seat, "work")
     if work_key is not None:
         # The seat also runs its lane B member: it locks blocks and signs
         # the work lane's half of every LDF certificate.
@@ -98,7 +112,7 @@ def start_seat(
             f"--genesis-file={CEREMONY_DIR / 'genesis.json'}",
             "--consensus=pos",
             "--role=validator",
-            f"--validator-key-file={CEREMONY_DIR / f'validator{seat}.key'}",
+            f"--validator-key-file={stake_key.as_posix()}",
             f"--p2p-identity-file={CEREMONY_DIR / f'validator{seat}.p2p'}",
             f"--port={p2p_port}",
             f"--db-path={seat_db}",

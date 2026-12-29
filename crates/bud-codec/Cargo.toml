@@ -11,12 +11,17 @@ description = "B.U.D. A0 codec registry: the frozen decoders and the candidate e
 # below is the frozen side.
 # The dictionary trainer (`zdict_builder`) is encoder side as well: a
 # shared dictionary is published as a public object and read back as bytes.
-zstd = { version = "=0.13.4", default-features = false, features = ["zdict_builder"] }
+zstd = { version = "=0.13.4", default-features = false, features = ["zdict_builder"], optional = true }
 # Pure-Rust decoder: it runs on the viewer's phone, so no C and no unsafe in
 # our tree.
 ruzstd = { version = "=0.9.1", default-features = false, features = ["std"] }
 sha2 = { version = "0.10", default-features = false }
 hmac = { version = "0.12", default-features = false }
+
+[features]
+default = ["zstd-c"]
+# libzstd as the encoder. A browser build leaves it out, so it links no C.
+zstd-c = ["dep:zstd"]
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

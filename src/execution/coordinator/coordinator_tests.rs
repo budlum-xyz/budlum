@@ -346,7 +346,6 @@ fn uel_worker_death_does_not_commit() {
         err,
         CoordinatorError::WorkerHalt { attempts: 3, .. }
     ));
-    assert!(coord_dead.supervisor().halt_alarm().is_some());
     assert_eq!(state.calculate_state_root(), root_before);
     assert_eq!(state.execution_state.execution_root(), exec_root_before);
     assert_eq!(state.get_nonce(&sender), 0);
@@ -758,6 +757,94 @@ fn budzero_stateful_storage_persists_across_blocks() {
     );
 }
 
+/// A `BudZero` call through the coordinator runs the machine and proves nothing, as a bare
+/// contract call does. It proved and verified a STARK inside the block, so one cheap transaction
+/// with a long loop cost every validator a proof of its whole trace.
+#[test]
+fn a_budzero_call_in_a_block_runs_without_a_proof() {
+    let (sender_seed, sender) = test_uel_signer(0x85);
+    let proposer = Address::from([0x86; 32]);
+    let mut state = funded_state(&[sender, proposer]);
+    let mut coord = ExecutionCoordinator::new();
+    let inst = |opcode, rd, rs1, rs2, imm| {
+        Instruction {
+            opcode,
+            rd,
+            rs1,
+            rs2,
+            imm,
+        }
+        .encode()
+        .to_le_bytes()
+    };
+    // Count down from 8,000 in two steps a turn: 16,003 of the 16,384 steps a
+    // call may take.
+    let code: Vec<u8> = [
+        inst(Opcode::Load, 1, 0, 0, 8_000),
+        inst(Opcode::Load, 2, 0, 0, 1),
+        inst(Opcode::Sub, 1, 1, 2, 0),
+        inst(Opcode::Jnz, 0, 1, 0, -1),
+        inst(Opcode::Halt, 0, 0, 0, 0),
+    ]
+    .concat();
+    let tx = |tag: u8, nonce, action| {
+        UelTx {
+            tx_hash: [tag; 32],
+            sender,
+            nonce,
+            ee: EeId::BUDZERO,
+            action,
+            value_attos: 0,
+            gas_limit_bgu: 1_000_000,
+            max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
+            max_priority_fee_per_bgu_attos: 0,
+            auth: UelTxAuth::default(),
+        }
+        .signed(sample_ctx().chain_id, &sender_seed)
+    };
+    let salt = [0xAB; 32];
+    let deployed = state
+        .execute_uel_block(
+            &mut coord,
+            sample_ctx(),
+            proposer,
+            &[tx(
+                0xB3,
+                0,
+                UelAction::Deploy {
+                    code: code.clone(),
+                    salt,
+                },
+            )],
+        )
+        .expect("deploy the counting contract");
+    let target = deployed[0].contract_address.expect("a contract address");
+    let bare = crate::execution::zkvm::ZkVmExecutor::execute_for_block(
+        &code,
+        crate::execution::zkvm::DEFAULT_CONTRACT_GAS_LIMIT,
+        crate::execution::zkvm::TxContext::default(),
+    )
+    .expect("the bare call runs");
+    assert_eq!(bare.steps, 16_003);
+    let called = state
+        .execute_uel_block(
+            &mut coord,
+            sample_ctx(),
+            proposer,
+            &[tx(
+                0xB4,
+                1,
+                UelAction::Call {
+                    target: target.0.to_vec(),
+                    input: Vec::new(),
+                },
+            )],
+        )
+        .expect("call the counting contract");
+    assert_eq!(called[0].status, UelReceiptStatus::Success);
+    assert!(called[0].gas_used_bgu >= bare.gas_used);
+}
+
 /// A `BudZero` contract's storage is its owner's to write. The owner is the account that deployed
 /// it, and a call from anyone else that carries a slot and a value is refused with the storage
 /// untouched.
@@ -917,6 +1004,7 @@ fn host_bridge_refuses_cross_ee_namespace_write_and_static_write() {
             id: vec![0x11; 20],
         },
         transport_failure: None,
+        read_refused: std::cell::Cell::new(false),
     };
 
     let wasm_ns = Namespace::new("ee/wasm/store").unwrap();
@@ -1007,7 +1095,9 @@ fn expansion_ee_all_twelve_environments_execute_on_devnet() {
     let mut nonce = 0u64;
     for (idx, (ee, ns)) in expansion_envs.iter().enumerate() {
         let idx_byte = u8::try_from(idx).unwrap_or(0);
-        let code = format!("expansion-contract-0x{:02x}", ee.0).into_bytes();
+        let mut code = format!("expansion-contract-0x{:02x}", ee.0).into_bytes();
+        code.resize(5_000, 0);
+        let code_bytes = code.len() as u64;
         let dep = state
             .execute_uel_block(
                 &mut coord,
@@ -1035,6 +1125,41 @@ fn expansion_ee_all_twelve_environments_execute_on_devnet() {
         assert_eq!(dep[0].status, UelReceiptStatus::Success);
         let target = dep[0].output.clone();
 
+        // Nothing in these environments spends BUD: value sent to one would be
+        // locked, so it is refused and only the fee leaves the sender.
+        let before = state.spendable_attos(&sender);
+        let paid = state
+            .execute_uel_block(
+                &mut coord,
+                ctx,
+                proposer,
+                &[UelTx {
+                    tx_hash: [0xE0u8.saturating_add(idx_byte); 32],
+                    sender,
+                    nonce,
+                    ee: *ee,
+                    action: UelAction::Call {
+                        target: target.clone(),
+                        input: b"paid".to_vec(),
+                    },
+                    value_attos: 1_000,
+                    gas_limit_bgu: 200_000,
+                    max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
+                    max_priority_fee_per_bgu_attos: 100,
+                    auth: UelTxAuth::default(),
+                }
+                .signed(ctx.chain_id, &sender_seed)],
+            )
+            .expect("expansion call with value");
+        nonce += 1;
+        assert_eq!(paid[0].status, UelReceiptStatus::Revert);
+        assert_eq!(
+            before - state.spendable_attos(&sender),
+            paid[0].fee.burned_attos
+                + paid[0].fee.security_pool_attos
+                + paid[0].fee.proposer_tip_attos
+        );
+
         let call = state
             .execute_uel_block(
                 &mut coord,
@@ -1060,6 +1185,36 @@ fn expansion_ee_all_twelve_environments_execute_on_devnet() {
             .expect("expansion call");
         nonce += 1;
         assert_eq!(call[0].status, UelReceiptStatus::Success);
+        // Base price, input, and the whole program with its key.
+        let price = 5_000 + 16 * 6 + 6 + target.len() as u64 + code_bytes;
+        assert_eq!(call[0].gas_used_bgu, price);
+
+        // One BGU less does not run it.
+        let short = state
+            .execute_uel_block(
+                &mut coord,
+                ctx,
+                proposer,
+                &[UelTx {
+                    tx_hash: [0xF0u8.saturating_add(idx_byte); 32],
+                    sender,
+                    nonce,
+                    ee: *ee,
+                    action: UelAction::Call {
+                        target: target.clone(),
+                        input: b"invoke".to_vec(),
+                    },
+                    value_attos: 0,
+                    gas_limit_bgu: price - 1,
+                    max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
+                    max_priority_fee_per_bgu_attos: 100,
+                    auth: UelTxAuth::default(),
+                }
+                .signed(ctx.chain_id, &sender_seed)],
+            )
+            .expect("expansion call without the gas to load its program");
+        nonce += 1;
+        assert_eq!(short[0].status, UelReceiptStatus::OutOfGas);
 
         let mut proof_key = Vec::with_capacity(5 + target.len() + 5);
         proof_key.extend_from_slice(b"data:");
@@ -1252,4 +1407,75 @@ fn universal_call_rolls_back_overbudget_child_and_never_leaks_alias_on_static_or
             .is_none(),
         "over-budget child must also roll back newly inserted alias"
     );
+}
+
+/// Deploys a `BudZero` program that logs a constant, owned by `[1; 32]`, and
+/// calls it as `caller` with `value` and a storage write.
+fn budzero_write_as(caller: EeIdentity, value: u128) -> (EeOutcome, bool) {
+    let code: Vec<u8> = [
+        (Opcode::Load, 1, 0, 7),
+        (Opcode::Log, 0, 1, 0),
+        (Opcode::Halt, 0, 0, 0),
+    ]
+    .into_iter()
+    .flat_map(|(opcode, rd, rs1, imm)| {
+        Instruction {
+            opcode,
+            rd,
+            rs1,
+            rs2: 0,
+            imm,
+        }
+        .encode()
+        .to_le_bytes()
+    })
+    .collect();
+    let mut call = EeCall {
+        kind: EeCallKind::Deploy,
+        caller: EeIdentity::new(EeId::BUDZERO, vec![1; 32]).unwrap(),
+        target: EeIdentity::new(EeId::BUDZERO, vec![2; 32]).unwrap(),
+        value: BudAmount(0),
+        input: code,
+        gas_limit: 200_000,
+        depth: 0,
+        tx_hash: [3; 32],
+    };
+    let mut host = budlum_uel_abi::mock::MemoryHost::new(1_000_000);
+    let mut ee = StatefulBudZeroEe::new();
+    let deployed = ee.execute(&sample_ctx(), &call, &mut host).unwrap();
+    assert_eq!(deployed.status, OutcomeStatus::Success);
+    call.kind = EeCallKind::Call;
+    call.caller = caller;
+    call.value = BudAmount(value);
+    call.input = [[4u8; 32].as_slice(), b"written"].concat();
+    let out = ee.execute(&sample_ctx(), &call, &mut host).unwrap();
+    let written = host.state.keys().any(|(ns, _)| ns == NS_BUDZERO_STORAGE);
+    (out, written)
+}
+
+/// The owner was compared by the bytes of its id alone, so an identity of
+/// another environment with the same bytes was the owner. Neither may a
+/// contract be sent BUD it can never spend.
+#[test]
+fn the_owner_of_a_budzero_contract_is_a_budzero_account() {
+    let id = |ee, bytes: &[u8]| EeIdentity::new(ee, bytes.to_vec()).unwrap();
+    let owner = id(EeId::BUDZERO, &[1; 32]);
+    let (out, written) = budzero_write_as(owner.clone(), 0);
+    assert_eq!((out.status, written), (OutcomeStatus::Success, true));
+    for stranger in [
+        id(EeId::SVM, &[1; 32]),
+        id(EeId::MOVE, &[2; 32]),
+        id(EeId::BUDZERO, &[5; 32]),
+    ] {
+        let (out, written) = budzero_write_as(stranger, 0);
+        assert_eq!((out.status, written), (OutcomeStatus::Revert, false));
+    }
+    let (out, written) = budzero_write_as(owner.clone(), 1);
+    assert_eq!((out.status, written), (OutcomeStatus::Revert, false));
+
+    // What a program reads as its sender.
+    assert_eq!(budzero_sender(&owner), [1; 32]);
+    let evm = budzero_sender(&id(EeId::EVM, &[1; 20]));
+    assert_ne!(evm.get(..20), Some([1u8; 20].as_slice()));
+    assert_ne!(evm, budzero_sender(&id(EeId::POLKAVM, &[1; 20])));
 }

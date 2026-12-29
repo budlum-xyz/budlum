@@ -35,6 +35,7 @@ pub mod mldsa;
 pub mod object;
 pub mod pcs_claim;
 pub mod prog_claim;
+pub mod sha256;
 pub mod verify_sig;
 
 use super::claim::SIG_CLAIM_PREFIX;

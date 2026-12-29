@@ -1,0 +1,127 @@
+# Project Name
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT) [![npm version](https://img.shields.io/npm/v/example.svg)](https://www.npmjs.com/package/example) [![Build Status](https://github.com/example/example/actions/workflows/ci.yml/badge.svg)](https://github.com/example/example/actions)
+
+> A small, fast and dependency-free library for working with files in the browser and in Node.js.
+
+## Table of Contents
+
+- [Features](#features)
+- [Installation](#installation)
+- [Usage](#usage)
+- [API](#api)
+- [Contributing](#contributing)
+- [License](#license)
+
+## Features
+
+- ✅ **Fast** – up to 10x faster than the alternatives
+- ✅ **Small** – less than 2 kB minified and gzipped
+- ✅ **Typed** – written in TypeScript, with type definitions included
+- 🔒 No dependencies, no telemetry
+
+## Installation
+
+```bash
+npm install example --save
+# or
+yarn add example
+pnpm add example
+```
+
+## Usage
+
+```js
+import { open, save } from 'example';
+
+const file = await open('./data.json');
+console.log(file.name, file.size); // => data.json 1024
+```
+
+### Options
+
+| Option | Type | Default | Description |
+| ------ | ---- | ------- | ----------- |
+| `name` | `string` | `"default"` | The name of the file. |
+| `size` | `number` | `0` | The maximum size, in bytes. |
+| `verbose` | `boolean` | `false` | Whether to print debug information to the console. |
+| `timeout` | `number` | `30000` | Time in milliseconds before the request fails. |
+
+> **Note**
+> This feature is experimental and may change in a future release.
+
+## Contributing
+
+Contributions are welcome! Please open an issue first to discuss what you would like to change. Make sure to update the tests as appropriate.
+
+1. Fork the repository
+2. Create your feature branch (`git checkout -b feature/my-feature`)
+3. Commit your changes (`git commit -m 'Add some feature'`)
+4. Push to the branch (`git push origin feature/my-feature`)
+5. Open a pull request
+
+## Changelog
+
+### [1.2.0] - 2024-03-15
+
+#### Added
+- Support for streaming responses ([#123](https://github.com/example/example/pull/123))
+#### Fixed
+- Fixed a bug where the connection was not closed on error
+#### Changed
+- **Breaking:** `init()` now returns a `Promise`
+
+## License
+
+This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+
+MIT License
+
+Copyright (c) 2024 Example Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the License. You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions and limitations under the License.
+
+---
+
+# Mimari
+
+Bu belge, sistemin nasıl kurulduğunu ve bölümlerin birbiriyle nasıl konuştuğunu anlatır.
+
+## Genel bakış
+
+Sistem üç katmandan oluşur:
+
+1. **Yerleşim** – hangi parçanın nerede duracağını belirler.
+2. **Doğrulama** – parçaların değişmediğini kanıtlar.
+3. **Onarım** – kaybolan parçaları kalanlardan yeniden kurar.
+
+| Alan | Tür | Açıklama |
+|---|---|---|
+| `id` | `u64` | İçeriğin sıra numarası |
+| `boyut` | `u32` | Bayt cinsinden uzunluk |
+| `kök` | `[u8; 32]` | Parçaların ortak özeti |
+
+### Kurulum
+
+```sh
+git clone https://github.com/example/example.git
+cd example
+cargo build --release
+./target/release/example --config config.toml
+```
+
+> **Not:** Üretim ortamında çalıştırmadan önce ayarları gözden geçirin.
+
+### Yapılacaklar
+
+- [x] Temel yapı
+- [ ] Belgelerin tamamlanması
+- [ ] Bütün testlerin geçmesi

@@ -1,0 +1,140 @@
+INFO: Analyzed target //legacy_quorum:legacy_quorum (1 packages loaded, 4 targets configured).
+[7 / 9] [Prepa] Checking the theorem of //legacy_quorum:legacy_quorum
+ERROR: budlum/verify/rattle/legacy_quorum/BUILD.bazel:5:15: Checking the theorem of //legacy_quorum:legacy_quorum failed: (Exit 1): rattle failed: error executing RattleTheorem command (from _library rule target //legacy_quorum:legacy_quorum) bazel-out/k8-fastbuild/bin/external/rattle+/rattle theorem --crate-name legacy_quorum --output bazel-out/k8-fastbuild/bin/legacy_quorum/legacy_quorum.theorem --threads 12 --logic-hashes ... (remaining 109 arguments skipped)
+Use --sandbox_debug to see verbose messages from the sandbox and retain the sandbox build root for debugging
+error: `lanes_reaches_two_thirds` has goals that its tactic doesn't prove
+ --> legacy_quorum/src/lib.rt:9:1
+  |
+9 | pub fn lanes_reaches_two_thirds(weight: u128, total: u128) -> bool
+  | ^
+      this-call : ThisCall
+      args : { weight : ℕ; total : ℕ; }
+      ranges : { weight : args.weight < (2 ^ 128); total : args.total < (2 ^ 128); }
+      after-if-total-gt0 : { value : Bool; branch :
+      | inl way
+        if-total-gt0 : { is : 0 < args.total; }
+        saturating_mul : { result : ℕ; ensures : { value : ⟦$at usize_bits λ bits. result ≡ min (self * other) (2 ^ bits - 1)⟧ where self = args.weight, other = 3, result = saturating_mul.result; }; range : saturating_mul.result < (2 ^ 128); }
+        saturating_mul-then-total-gt0 : { result : ℕ; ensures : { value : ⟦$at usize_bits λ bits. result ≡ min (self * other) (2 ^ bits - 1)⟧ where self = args.total, other = 2, result = saturating_mul-then-total-gt0.result; }; range : saturating_mul-then-total-gt0.result < (2 ^ 128); }
+        if-saturating_mul-saturating_mul : { is : saturating_mul-then-total-gt0.result ≤ saturating_mul.result; }
+        value-is : after-if-total-gt0.value ≡ true
+      | inr way
+        not-then-total-gt0 : { branch :
+        | inl way
+          if-total-gt0 : { is : args.total ≤ 0; }
+        | inr way
+          if-total-gt0 : { is : 0 < args.total; }
+          saturating_mul : { result : ℕ; ensures : { value : ⟦$at usize_bits λ bits. result ≡ min (self * other) (2 ^ bits - 1)⟧ where self = args.weight, other = 3, result = saturating_mul.result; }; range : saturating_mul.result < (2 ^ 128); }
+          saturating_mul-then-total-gt0 : { result : ℕ; ensures : { value : ⟦$at usize_bits λ bits. result ≡ min (self * other) (2 ^ bits - 1)⟧ where self = args.total, other = 2, result = saturating_mul-then-total-gt0.result; }; range : saturating_mul-then-total-gt0.result < (2 ^ 128); }
+          if-saturating_mul-saturating_mul : { is : saturating_mul.result < saturating_mul-then-total-gt0.result; }
+        }
+        value-is : after-if-total-gt0.value ≡ false
+      }
+    goal returns, line 12 : ⟦result ≡ (ltb 0 total && leb (2 * total) (3 * weight))⟧ where weight = args.weight, total = args.total, result = after-if-total-gt0.value
+      -- change the statement, or bring in a hypothesis that rules out the values shown: `grind_qf`: the goal does not follow.
+      -- The hypotheses hold, and the goal fails, where it asks for `Rattle.legacy_quorum.contracts.lanes_reaches_two_thirds-ensures-as-written {𝓁} record {} known.this-call known.args.weight known.args.total known.after-if-total-gt0.value`
+      -- at `std.Bool.◌&&◌ (native.Bool.ltb 0 known.args.total) (native.Bool.leb (Prim.Native.Nat.◌*◌ 2 known.args.total) (Prim.Native.Nat.◌*◌ 3 known.args.weight))` = `std.Bool.false`
+      -- `known.after-if-total-gt0.value` = `std.Bool.true`, `known.args.total` = `170141183460469231731687303715884105728`, `native.Bool.ltb 0 known.args.total` = `std.Bool.true`, `known.args.weight` = `113427455640312821154458202477256070485`, `Prim.Native.Nat.compare (Prim.Native.Nat.◌*◌ 2 known.args.total) (Prim.Native.Nat.◌*◌ 3 known.args.weight)`
+      -- = `Prim.Native.Nat.gt`, `native.Bool.leb (Prim.Native.Nat.◌*◌ 2 known.args.total) (Prim.Native.Nat.◌*◌ 3 known.args.weight)` = `std.Bool.false`
+      -- `Prim.Native.Nat.min (Prim.Native.Nat.◌*◌ known.args.weight 3) 340282366920938463463374607431768211455` = `340282366920938463463374607431768211455`
+      -- `Prim.Native.Nat.min (Prim.Native.Nat.◌*◌ known.args.total 2) 340282366920938463463374607431768211455` = `340282366920938463463374607431768211455`
+    if a goal is false, fix the code, its contract or an invariant
+    otherwise answer each goal in proofs/, like this:
+      from RattleGenerated.Prelude use ThisTarget
+      mod proofs ⦃this_target : ThisTarget⦄ where
+      from Rattle.legacy_quorum.crate.needs use lanes_reaches_two_thirds-returns-goal
+      pub lanes_reaches_two_thirds-returns {𝓁} : lanes_reaches_two_thirds-returns-goal {𝓁}
+      -- A tactic sees inside an `unfoldable` spec only with the line `unfolding NAME` here.
+      lanes_reaches_two_thirds-returns known = grind_qf
+error: `has_supermajority` has goals that its tactic doesn't prove
+  --> legacy_quorum/src/lib.rt:17:1
+   |
+17 | pub fn has_supermajority(signed: u128, total: u128) -> bool
+   | ^
+      this-call : ThisCall
+      args : { signed : ℕ; total : ℕ; }
+      ranges : { signed : args.signed < (2 ^ 128); total : args.total < (2 ^ 128); }
+      after-if-total-gt0 : { value : Bool; branch :
+      | inl way
+        if-total-gt0 : { is : 0 < args.total; }
+        saturating_mul : { result : ℕ; ensures : { value : ⟦$at usize_bits λ bits. result ≡ min (self * other) (2 ^ bits - 1)⟧ where self = args.signed, other = 3, result = saturating_mul.result; }; range : saturating_mul.result < (2 ^ 128); }
+        saturating_mul-then-total-gt0 : { result : ℕ; ensures : { value : ⟦$at usize_bits λ bits. result ≡ min (self * other) (2 ^ bits - 1)⟧ where self = args.total, other = 2, result = saturating_mul-then-total-gt0.result; }; range : saturating_mul-then-total-gt0.result < (2 ^ 128); }
+        if-saturating_mul-saturating_mul : { is : saturating_mul-then-total-gt0.result < saturating_mul.result; }
+        value-is : after-if-total-gt0.value ≡ true
+      | inr way
+        not-then-total-gt0 : { branch :
+        | inl way
+          if-total-gt0 : { is : args.total ≤ 0; }
+        | inr way
+          if-total-gt0 : { is : 0 < args.total; }
+          saturating_mul : { result : ℕ; ensures : { value : ⟦$at usize_bits λ bits. result ≡ min (self * other) (2 ^ bits - 1)⟧ where self = args.signed, other = 3, result = saturating_mul.result; }; range : saturating_mul.result < (2 ^ 128); }
+          saturating_mul-then-total-gt0 : { result : ℕ; ensures : { value : ⟦$at usize_bits λ bits. result ≡ min (self * other) (2 ^ bits - 1)⟧ where self = args.total, other = 2, result = saturating_mul-then-total-gt0.result; }; range : saturating_mul-then-total-gt0.result < (2 ^ 128); }
+          if-saturating_mul-saturating_mul : { is : saturating_mul.result ≤ saturating_mul-then-total-gt0.result; }
+        }
+        value-is : after-if-total-gt0.value ≡ false
+      }
+    goal returns, line 20 : ⟦result ≡ (ltb 0 total && ltb (2 * total) (3 * signed))⟧ where signed = args.signed, total = args.total, result = after-if-total-gt0.value
+      -- change the statement, or bring in a hypothesis that rules out the values shown: `grind_qf`: the goal does not follow.
+      -- The hypotheses hold, and the goal fails, where it asks for `Rattle.legacy_quorum.contracts.has_supermajority-ensures-as-written {𝓁} record {} known.this-call known.args.signed known.args.total known.after-if-total-gt0.value`
+      -- at `std.Bool.◌&&◌ (native.Bool.ltb 0 known.args.total) (native.Bool.ltb (Prim.Native.Nat.◌*◌ 2 known.args.total) (Prim.Native.Nat.◌*◌ 3 known.args.signed))` = `std.Bool.true`
+      -- `known.after-if-total-gt0.value` = `std.Bool.false`, `known.args.total` = `170141183460469231731687303715884105728`, `native.Bool.ltb 0 known.args.total` = `std.Bool.true`, `known.args.signed` = `113427455640312821154458202477256070486`, `native.Bool.ltb (Prim.Native.Nat.◌*◌ 2 known.args.total) (Prim.Native.Nat.◌*◌ 3 known.args.signed)`
+      -- = `std.Bool.true`, `Prim.Native.Nat.min (Prim.Native.Nat.◌*◌ known.args.signed 3) 340282366920938463463374607431768211455` = `340282366920938463463374607431768211455`
+      -- `Prim.Native.Nat.min (Prim.Native.Nat.◌*◌ known.args.total 2) 340282366920938463463374607431768211455` = `340282366920938463463374607431768211455`
+    if a goal is false, fix the code, its contract or an invariant
+    otherwise answer each goal in proofs/, like this:
+      from RattleGenerated.Prelude use ThisTarget
+      mod proofs ⦃this_target : ThisTarget⦄ where
+      from Rattle.legacy_quorum.crate.needs use has_supermajority-returns-goal
+      pub has_supermajority-returns {𝓁} : has_supermajority-returns-goal {𝓁}
+      -- A tactic sees inside an `unfoldable` spec only with the line `unfolding NAME` here.
+      has_supermajority-returns known = grind_qf
+error: `min_supermajority_weight` has goals that its tactic doesn't prove
+  --> legacy_quorum/src/lib.rt:26:1
+   |
+26 | pub fn min_supermajority_weight(total: u128) -> u128
+   | ^
+      this-call : ThisCall
+      args : { total : ℕ; }
+      ranges : { total : args.total < (2 ^ 128); }
+      saturating_mul : { result : ℕ; ensures : { value : ⟦$at usize_bits λ bits. result ≡ min (self * other) (2 ^ bits - 1)⟧ where self = args.total, other = 2, result = saturating_mul.result; }; range : saturating_mul.result < (2 ^ 128); }
+      saturating_add : { result : ℕ; ensures : ⟦value : $at usize_bits λ bits. result ≡ min (self + other) (2 ^ bits - 1); bounds : self ≤ result × other ≤ result × result ≤ self + other⟧ where self = saturating_mul.result / 3, other = 1, result = saturating_add.result; range : saturating_add.result < (2 ^ 128); }
+    goal returns-clause-above, line 30 : ⟦2 * total < 3 * result⟧ where total = args.total, result = saturating_add.result
+      -- change the statement, or bring in a hypothesis that rules out the values shown: `grind_qf`: the goal does not follow.
+      -- The hypotheses hold, and the goal fails, where it asks for `Rattle.legacy_quorum.contracts.min_supermajority_weight-ensures-above {𝓁} record {} known.this-call known.args.total known.saturating_add.result`
+      -- at `known.args.total` = `170141183460469231731687303715884105729`, `known.saturating_add.result` = `113427455640312821154458202477256070486`, `known.saturating_mul.result` = `340282366920938463463374607431768211455`, `Prim.Native.Nat.min (Prim.Native.Nat.◌*◌ known.args.total 2) 340282366920938463463374607431768211455`
+      -- = `340282366920938463463374607431768211455`, `Prim.Native.Nat.◌/◌ known.saturating_mul.result 3` = `113427455640312821154458202477256070485`, `Prim.Native.Nat.min (Prim.Native.Nat.◌+◌ (Prim.Native.Nat.◌/◌ known.saturating_mul.result 3) 1) 340282366920938463463374607431768211455`
+      -- = `113427455640312821154458202477256070486`, `Prim.Native.Nat.◌%◌ known.saturating_mul.result 3` = `0`
+    if a goal is false, fix the code, its contract or an invariant
+    otherwise answer each goal in proofs/, like this:
+      from RattleGenerated.Prelude use ThisTarget
+      mod proofs ⦃this_target : ThisTarget⦄ where
+      from Rattle.legacy_quorum.crate.needs use min_supermajority_weight-returns-clause-above-goal
+      pub min_supermajority_weight-returns-clause-above {𝓁} : min_supermajority_weight-returns-clause-above-goal {𝓁}
+      -- A tactic sees inside an `unfoldable` spec only with the line `unfolding NAME` here.
+      min_supermajority_weight-returns-clause-above known = grind_qf
+error: `tendermint_quorum_threshold` has goals that its tactic doesn't prove
+  --> legacy_quorum/src/lib.rt:35:1
+   |
+35 | pub fn tendermint_quorum_threshold(total: u128) -> u128
+   | ^
+      this-call : ThisCall
+      args : { total : ℕ; }
+      ranges : { total : args.total < (2 ^ 128); }
+    goal overflow_mul-result, line 39 : (args.total * 2) < (2 ^ 128)
+      -- change the statement, or bring in a hypothesis that rules out the values shown: `grind_qf`: the goal does not follow.
+      -- The hypotheses hold, and the goal fails, where it asks for `Prim.Native.Nat.◌<◌ (Prim.Native.Nat.◌*◌ known.args.total 2) (Prim.Native.Nat.◌^◌ 2 128)`, at `known.args.total`
+      -- = `170141183460469231731687303715884105728`
+    if a goal is false, fix the code, its contract or an invariant
+    otherwise answer each goal in proofs/, like this:
+      from RattleGenerated.Prelude use ThisTarget
+      mod proofs ⦃this_target : ThisTarget⦄ where
+      from Rattle.legacy_quorum.crate.needs use tendermint_quorum_threshold-overflow_mul-result-goal
+      pub tendermint_quorum_threshold-overflow_mul-result {𝓁} : tendermint_quorum_threshold-overflow_mul-result-goal {𝓁}
+      -- A tactic sees inside an `unfoldable` spec only with the line `unfolding NAME` here.
+      tendermint_quorum_threshold-overflow_mul-result known = grind_qf
+found 4 errors
+INFO: Found 1 target...
+Target //legacy_quorum:legacy_quorum failed to build
+Use --verbose_failures to see the command lines of failed build steps.
+INFO: Elapsed time: 4.029s, Critical Path: 3.44s
+INFO: 8 processes: 2 internal, 6 linux-sandbox.
+ERROR: Build did NOT complete successfully

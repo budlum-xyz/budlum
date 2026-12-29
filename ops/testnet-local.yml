@@ -18,6 +18,15 @@
 # member, so all sixteen lane seats are online and no quorum is reduced.
 # The other destinations are local stand-ins. Keys stay in the ceremony volume.
 #
+# Twenty of the ceremony's keys are trees of 2^20 one-time keys: together about
+# two hours of four cores. Made once, they start every later stack:
+#
+#   budlum-tools testnet-rehearsal --prepare <dir>
+#   chmod -R a+rX <dir>       # the containers run as user 1000
+#   BUDLUM_REHEARSAL_KEYS=<dir> docker compose -f ops/testnet-local.yml up -d --build
+#
+# The ceremony takes the keys that directory holds and makes the others.
+#
 # Published on loopback only: RPC 28545 (no API key), faucet 28600,
 # explorer API 28700, Prometheus 29091, Grafana 23000.
 
@@ -50,6 +59,8 @@ services:
       # key file, so the file must be writable where `bud` signs, while the
       # ceremony volume stays read-only on every node.
       - rpc_data:/home/budlum/rpc-data
+      # Keys made beforehand, if there are any (see the top of the file).
+      - ${BUDLUM_REHEARSAL_KEYS:-prepared_keys}:/home/budlum/prepared:ro
     environment:
       - RUST_LOG=info
       # The ceremony seals the rehearsal wallets, so it needs the password the
@@ -65,21 +76,48 @@ services:
         [ -f "$$dir/genesis.json" ] && exit 0
         wallets=/home/budlum/rpc-data/wallets
         mkdir -p "$$dir/operators" "$$dir/work" "$$wallets"
+        # `have <name> <record>` is true once the ceremony holds the key
+        # <name>: made by an earlier start, or copied from the prepared set.
+        # The record comes last, as it does when the key is made.
+        have() {
+          [ -f "$$dir/$$2" ] && return 0
+          # What an interrupted ceremony left of the key is no key.
+          rm -f "$$dir/$$1".*
+          [ -f "/home/budlum/prepared/$$2" ] || return 1
+          for file in "/home/budlum/prepared/$$1".*; do
+            [ "$$file" = "/home/budlum/prepared/$$2" ] || cp "$$file" "$$dir/" || exit 1
+          done
+          cp "/home/budlum/prepared/$$2" "$$dir/$$2" || exit 1
+        }
         # Eight full-validator records go into the ceremony. Each names its
         # node's P2P identity, so genesis seats the validator where custody
         # deliveries and repairs reach that node.
         for i in 1 2 3 4 5 6 7 8; do
-          bud validator init --chain-id 45261 --moniker "validator$$i" \
-            --key-file "$$dir/validator$$i.key" --record-out "$$dir/operators/validator$$i.json" \
-            --identity-file "$$dir/validator$$i.p2p"
+          have "validator$$i" "operators/validator$$i.json" ||
+            bud validator init --chain-id 45261 --moniker "validator$$i" \
+              --key-file "$$dir/validator$$i.key" --record-out "$$dir/operators/validator$$i.json" \
+              --identity-file "$$dir/validator$$i.p2p"
         done
         # Eight work-lane members (lane B): a wallet for each member account
         # and the LMS key its seat locks and attests with.
         for i in 1 2 3 4 5 6 7 8; do
+          have "work$$i" "work/work$$i.json" && continue
           member=$$(bud wallet create --key-file "$$dir/work$$i.wallet" | sed -n 's/^address: 0x//p')
           bud work init --member "$$member" --moniker "work$$i" \
             --key-file "$$dir/work$$i.key" --record-out "$$dir/work/work$$i.json"
         done
+        # The signers of the PoA and BFT echo domains. The hub checks every
+        # block of a domain against these keys, so the record holds them all;
+        # the key files stay with the domains' producers.
+        for kind in poa bft; do
+          have "echo-$$kind" "echo-$$kind.json" ||
+            bud domain quorum-init --kind "$$kind" --count 4 --chain-id 45261 \
+              --keys-out "$$dir/echo-$$kind.keys" --record-out "$$dir/echo-$$kind.json"
+        done
+        # The three authorities of the PoA domain a scenario registers later.
+        have bank-poa bank-poa.json ||
+          bud domain quorum-init --kind poa --count 3 --chain-id 4242 \
+            --keys-out "$$dir/bank-poa.keys" --record-out "$$dir/bank-poa.json"
         for i in 1 2 3 4 5 6 7 8; do
           if [ "$$i" -le 4 ]; then host="validator$$i"; port=5001; else host="validator$$(($$i - 4))"; port=5002; fi
           bud node identity --identity-file "$$dir/validator$$i.p2p" --host "$$host" --port "$$port" \
@@ -108,14 +146,11 @@ services:
           --burn-reserve 5454545454545454545454545454545454545454545454545454545454545454 \
           --bns-primary-seller "$$alice" \
           --work-members "$$dir/work" \
-          --poa-authority 6161616161616161616161616161616161616161616161616161616161616161 \
-          --poa-authority 6262626262626262626262626262626262626262626262626262626262626262 \
-          --poa-authority 6363636363636363636363636363636363636363636363636363636363636363 \
-          --poa-authority 6464646464646464646464646464646464646464646464646464646464646464 \
-          --bft-validator 7171717171717171717171717171717171717171717171717171717171717171 \
-          --bft-validator 7272727272727272727272727272727272727272727272727272727272727272 \
-          --bft-validator 7373737373737373737373737373737373737373737373737373737373737373 \
-          --bft-validator 7474747474747474747474747474747474747474747474747474747474747474 \
+          --echo-domain-record "$$dir/echo-poa.json" \
+          --echo-domain-record "$$dir/echo-bft.json" \
+          --heir-ledger 0x00000000000000000000000000000000000b0d1e \
+          --heir-period 1300 \
+          --heir-committee 0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd \
           --out "$$dir/genesis.tmp"
         mv "$$dir/genesis.tmp" "$$dir/genesis.json"
     restart: "no"
@@ -140,11 +175,10 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
-      # Each seat derives its lane A and LMS work-lane trees before it
-      # listens: about 70 s for one seat of a release build, several
-      # minutes for eight seats on four cores. A failed check inside this
-      # window does not count; the first passing one marks the container
-      # healthy.
+      # Each seat reads its lane trees from the leaf rows the ceremony
+      # stored; a seat without them hashes both trees again before it
+      # listens. A failed check inside this window does not count; the
+      # first passing one marks the container healthy.
       start_period: 600s
     depends_on:
       ceremony:
@@ -168,11 +202,10 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
-      # Each seat derives its lane A and LMS work-lane trees before it
-      # listens: about 70 s for one seat of a release build, several
-      # minutes for eight seats on four cores. A failed check inside this
-      # window does not count; the first passing one marks the container
-      # healthy.
+      # Each seat reads its lane trees from the leaf rows the ceremony
+      # stored; a seat without them hashes both trees again before it
+      # listens. A failed check inside this window does not count; the
+      # first passing one marks the container healthy.
       start_period: 600s
     depends_on:
       ceremony:
@@ -198,11 +231,10 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
-      # Each seat derives its lane A and LMS work-lane trees before it
-      # listens: about 70 s for one seat of a release build, several
-      # minutes for eight seats on four cores. A failed check inside this
-      # window does not count; the first passing one marks the container
-      # healthy.
+      # Each seat reads its lane trees from the leaf rows the ceremony
+      # stored; a seat without them hashes both trees again before it
+      # listens. A failed check inside this window does not count; the
+      # first passing one marks the container healthy.
       start_period: 600s
     depends_on:
       ceremony:
@@ -228,11 +260,10 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
-      # Each seat derives its lane A and LMS work-lane trees before it
-      # listens: about 70 s for one seat of a release build, several
-      # minutes for eight seats on four cores. A failed check inside this
-      # window does not count; the first passing one marks the container
-      # healthy.
+      # Each seat reads its lane trees from the leaf rows the ceremony
+      # stored; a seat without them hashes both trees again before it
+      # listens. A failed check inside this window does not count; the
+      # first passing one marks the container healthy.
       start_period: 600s
     depends_on:
       ceremony:
@@ -356,6 +387,8 @@ services:
 
 volumes:
   ceremony:
+  # Stays empty: it stands in for BUDLUM_REHEARSAL_KEYS.
+  prepared_keys:
   validator1_data:
   validator2_data:
   validator3_data:

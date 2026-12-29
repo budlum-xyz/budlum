@@ -76,11 +76,11 @@ pub fn generate(out_dir: &Path) -> Result<String, String> {
     for seed in SEEDS {
         let path = out_dir.join(seed.name);
         std::fs::write(&path, seed.bytes)
-            .map_err(|e| format!("{} yazilamadi: {e}", path.display()))?;
+            .map_err(|e| format!("{} could not be written: {e}", path.display()))?;
 
         // Read back after writing. This is not pedantry: the failure of the shell
         // version was exactly "it thought it wrote, it wrote something else" and nobody
-        // bakmadi.
+        // looked.
         let back = std::fs::read(&path)
             .map_err(|e| format!("{} could not be read: {e}", path.display()))?;
         if back != seed.bytes {
@@ -144,7 +144,7 @@ pub fn self_test() -> Result<String, String> {
     }
 
     let count = std::fs::read_dir(&tmp)
-        .map_err(|e| format!("{} listelenemedi: {e}", tmp.display()))?
+        .map_err(|e| format!("{} could not be listed: {e}", tmp.display()))?
         .count();
     let _ = std::fs::remove_dir_all(&tmp);
 
@@ -203,7 +203,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         generate(&tmp).expect("generation must succeed");
         for seed in SEEDS {
-            let got = std::fs::read(tmp.join(seed.name)).expect("tohum okunmali");
+            let got = std::fs::read(tmp.join(seed.name)).expect("the seed must be readable");
             assert_eq!(got, seed.bytes, "{}", seed.name);
         }
         let _ = std::fs::remove_dir_all(&tmp);

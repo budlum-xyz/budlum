@@ -18,9 +18,12 @@
 //!    While `local_height < cooldown_until_block`, both new evidence intake
 //!    and domain readmission refuse fail-closed.
 //! 3. **Sliding-window adverse-round circuit breaker.** If a vote-based domain
-//!    accumulates `ANOMALY_TRIP_THRESHOLD` `Disputed` or `AgreedRefusal`
-//!    rounds within `ANOMALY_WINDOW_BLOCKS` local blocks, the guard trips
-//!    automatically and reports `true` so the intake freezes the domain.
+//!    accumulates `ANOMALY_TRIP_THRESHOLD` adverse events (`Disputed` rounds,
+//!    proven protocol faults, refuted fork schedules) within
+//!    `ANOMALY_WINDOW_BLOCKS` local blocks, the guard arms the cooldown
+//!    automatically. An `AgreedRefusal` is not one of them: it says that the
+//!    bytes some provers carried prove nothing, which those provers can
+//!    arrange at will and at no loss, and says nothing about the domain.
 
 use crate::cross_domain::external::spec::DomainKey;
 use serde::{Deserialize, Serialize};
@@ -33,10 +36,10 @@ const MAX_CONTRADICTED_CLAIMS_PER_DOMAIN: usize = 64;
 /// Maximum adverse-round block timestamps retained per external domain.
 const MAX_ADVERSE_EVENTS_PER_DOMAIN: usize = 64;
 
-/// Sliding local-block window over which adverse quorum rounds are counted.
+/// Sliding local-block window over which adverse events are counted.
 const ANOMALY_WINDOW_BLOCKS: u64 = 720;
 
-/// Number of adverse quorum rounds inside `ANOMALY_WINDOW_BLOCKS` that
+/// Number of adverse events inside `ANOMALY_WINDOW_BLOCKS` that
 /// automatically trips the domain cooldown.
 const ANOMALY_TRIP_THRESHOLD: usize = 4;
 
@@ -83,8 +86,8 @@ pub struct DomainGuardRecord {
     pub cooldown_until_block: u64,
     /// Bounded FIFO ring of contradicted attestation claims.
     pub contradicted_claims: Vec<ContradictedClaim>,
-    /// Bounded sliding window of local block heights where an adverse quorum
-    /// outcome (`Disputed` or `AgreedRefusal`) closed.
+    /// Bounded sliding window of local block heights where an adverse event (a
+    /// `Disputed` round, a proven fault, a refuted fork schedule) was recorded.
     pub adverse_round_blocks: Vec<u64>,
 }
 
@@ -229,7 +232,7 @@ impl IntakeGuard {
         rec.cooldown_until_block
     }
 
-    /// Records an adverse quorum outcome (`Disputed` or `AgreedRefusal`) at
+    /// Records an adverse event (never a refused round, see the module) at
     /// `local_height` and returns `true` when the sliding window hits
     /// `ANOMALY_TRIP_THRESHOLD`, arming an automatic cooldown with zero
     /// operator intervention.

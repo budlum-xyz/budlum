@@ -191,26 +191,6 @@ impl NameRecord {
             records: std::collections::BTreeMap::new(),
         }
     }
-
-    #[must_use]
-    pub fn with_storage(
-        mut self,
-        storage_root: [u8; 32],
-        storage_domain_id: u32,
-        height: u64,
-    ) -> Self {
-        self.storage_root = Some(storage_root);
-        self.storage_domain_id = Some(storage_domain_id);
-        self.storage_root_height = Some(height);
-        self
-    }
-
-    #[must_use]
-    pub fn with_address(mut self, address: Address, domain_id: Option<u32>) -> Self {
-        self.address = Some(address);
-        self.consensus_domain_id = domain_id;
-        self
-    }
 }
 
 /// Lifecycle state of a registered `.bud` name at a given epoch.

@@ -1,6 +1,9 @@
+use crate::core::address::Address;
+use crate::core::chunk_map::ChunkMap;
 use crate::core::hash::hash_fields_bytes;
+use crate::core::shared::Shared;
 use crate::cross_domain::message::{CrossDomainMessage, MessageId, MessageKind};
-use crate::domain::types::Hash32;
+use crate::domain::types::{DomainId, Hash32};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -13,31 +16,129 @@ const MAX_CUSTOM_KIND_BYTES: usize = 256;
 /// bounds a burst, not the registry's lifetime.
 const MAX_REGISTERED_MESSAGES: usize = 65_536;
 
-/// Most live messages one sender holds, so one sender cannot fill the
-/// registry every other sender shares.
+/// Most of them that domains sent. The other half is the bridge's own: what a
+/// domain writes into its blocks costs its sender a fee, and nobody closes the
+/// value path by filling the registry with such messages.
+const MAX_CARRIED_MESSAGES: usize = MAX_REGISTERED_MESSAGES / 2;
+
+/// Live messages a source domain sends whatever the others hold: a registry
+/// that domains filled still takes the messages of every other domain.
+const SOURCE_SHARE: usize = 16;
+
+/// Most live messages one sender holds from one source domain, so one sender
+/// cannot fill the registry every other sender shares. The source domain
+/// counts with it, because it is the source that says who sent a message: a
+/// domain that writes another account's address spends its own room, not that
+/// account's.
 const MAX_MESSAGES_PER_SENDER: usize = 256;
+
+/// How long the registry keeps a message past its expiry.
+pub(crate) const MESSAGE_RETENTION_BLOCKS: u64 =
+    10 * crate::cross_domain::nonce::FINALITY_PRUNE_DEPTH;
 
 /// Most bytes of sender key or signature a message carries.
 const MAX_MESSAGE_AUTH_BYTES: usize = 8_192;
 
-/// Longest a message row may be retained. `expiry_height` and `source_height`
-/// are chosen by whoever built the message, so a row that names `u64::MAX`
-/// would otherwise never be pruned and the registry would grow without bound.
+/// Furthest ahead of the hub height a message may expire. `expiry_height` is
+/// chosen by whoever built the message, so a row that names `u64::MAX` would
+/// otherwise never be pruned and the registry would grow without bound.
 /// Ten years of six-second blocks.
 pub(crate) const MAX_MESSAGE_LIFETIME_BLOCKS: u64 = 52_560_000;
 
+/// Whose the messages are, counted, so that a new one does not walk them all.
+#[derive(Debug, Clone, Default)]
+struct Tally {
+    /// Messages of the bridge.
+    bridge: usize,
+    /// Messages domains sent.
+    carried: usize,
+    /// Those, by source domain.
+    by_source: BTreeMap<DomainId, usize>,
+    /// Every message, by source domain and sender.
+    by_sender: BTreeMap<(DomainId, Address), usize>,
+}
+
+impl Tally {
+    fn add(&mut self, message: &CrossDomainMessage) {
+        if message.kind.is_bridge() {
+            self.bridge += 1;
+        } else {
+            self.carried += 1;
+            *self.by_source.entry(message.source_domain).or_default() += 1;
+        }
+        let sender = (message.source_domain, message.sender);
+        *self.by_sender.entry(sender).or_default() += 1;
+    }
+
+    fn of<'a>(messages: impl Iterator<Item = &'a CrossDomainMessage>) -> Self {
+        let mut tally = Self::default();
+        messages.for_each(|message| tally.add(message));
+        tally
+    }
+
+    /// Whether one more message has room.
+    fn check_room(&self, message: &CrossDomainMessage) -> Result<(), String> {
+        let sender = (message.source_domain, message.sender);
+        if self.by_sender.get(&sender).copied().unwrap_or(0) >= MAX_MESSAGES_PER_SENDER {
+            return Err(format!(
+                "Sender holds its maximum of {MAX_MESSAGES_PER_SENDER} live messages from domain {}",
+                message.source_domain
+            ));
+        }
+        if message.kind.is_bridge() {
+            if self.bridge >= MAX_REGISTERED_MESSAGES - MAX_CARRIED_MESSAGES {
+                return Err(format!(
+                    "The message registry holds its maximum of {} bridge messages",
+                    MAX_REGISTERED_MESSAGES - MAX_CARRIED_MESSAGES
+                ));
+            }
+            return Ok(());
+        }
+        let from_source = self
+            .by_source
+            .get(&message.source_domain)
+            .copied()
+            .unwrap_or(0);
+        if self.carried >= MAX_CARRIED_MESSAGES && from_source >= SOURCE_SHARE {
+            return Err(format!(
+                "The message registry holds its maximum of {MAX_CARRIED_MESSAGES} messages of domains, and domain {} its own {SOURCE_SHARE}",
+                message.source_domain
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(from = "RegistryRows")]
 pub struct CrossDomainMessageRegistry {
-    #[serde(with = "crate::core::map_keys")]
-    messages: BTreeMap<MessageId, CrossDomainMessage>,
+    #[serde(with = "crate::core::map_keys::chunked")]
+    messages: ChunkMap<MessageId, Shared<CrossDomainMessage>>,
+    /// Derived from the messages, never stored.
+    #[serde(skip)]
+    tally: Tally,
+}
+
+/// The stored form of the registry.
+#[derive(Deserialize)]
+struct RegistryRows {
+    #[serde(with = "crate::core::map_keys::chunked")]
+    messages: ChunkMap<MessageId, Shared<CrossDomainMessage>>,
+}
+
+impl From<RegistryRows> for CrossDomainMessageRegistry {
+    fn from(rows: RegistryRows) -> Self {
+        Self {
+            tally: Tally::of(rows.messages.values().map(|message| &**message)),
+            messages: rows.messages,
+        }
+    }
 }
 
 impl CrossDomainMessageRegistry {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            messages: BTreeMap::new(),
-        }
+        Self::default()
     }
 
     /// Drops messages whose useful life is over: the
@@ -45,24 +146,24 @@ impl CrossDomainMessageRegistry {
     /// that never forgets is unbounded per-block cost and unbounded state.
     /// A message past `expiry_height + retention` can never again be
     /// consumed (mint/unlock refuse expired messages), so keeping it buys
-    /// nothing - re-registering a dead id is equally dead. Zero-expiry
-    /// messages age from `source_height` instead. Returns the drop count.
+    /// nothing - every door refuses to register it again
+    /// (`CrossDomainMessage::check_live_at`). A row is dropped on its expiry
+    /// alone: its source height counts another chain's blocks. Returns the
+    /// drop count.
     pub fn prune_expired(&mut self, current_height: u64, retention_blocks: u64) -> usize {
-        let before = self.messages.len();
-        self.messages.retain(|_, m| {
-            let horizon = if m.expiry_height != 0 {
-                m.expiry_height
-            } else {
-                m.source_height
-            };
-            // The horizon is chosen by whoever built the message, so a
-            // far-future or `u64::MAX` value would make the row immortal.
-            // A horizon beyond the maximum lifetime counts as already
-            // expired, so no declared height can outlive the bound.
-            horizon <= current_height.saturating_add(MAX_MESSAGE_LIFETIME_BLOCKS)
-                && horizon.saturating_add(retention_blocks) > current_height
-        });
-        before - self.messages.len()
+        let over: Vec<MessageId> = self
+            .messages
+            .iter()
+            .filter(|(_, m)| m.expiry_height.saturating_add(retention_blocks) <= current_height)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &over {
+            self.messages.remove(id);
+        }
+        if !over.is_empty() {
+            self.tally = Tally::of(self.messages());
+        }
+        over.len()
     }
 
     /// Performs the requested operation.
@@ -107,32 +208,24 @@ impl CrossDomainMessageRegistry {
                 "A cross-domain message's sender key or signature exceeds {MAX_MESSAGE_AUTH_BYTES} bytes"
             ));
         }
-        if self.messages.len() >= MAX_REGISTERED_MESSAGES {
-            return Err(format!(
-                "The message registry holds its maximum of {MAX_REGISTERED_MESSAGES} messages"
-            ));
-        }
-        let from_sender = self
-            .messages
-            .values()
-            .filter(|m| m.sender == message.sender)
-            .count();
-        if from_sender >= MAX_MESSAGES_PER_SENDER {
-            return Err(format!(
-                "Sender holds its maximum of {MAX_MESSAGES_PER_SENDER} live messages"
-            ));
-        }
-        self.messages.insert(message.message_id, message);
+        self.tally.check_room(&message)?;
+        self.tally.add(&message);
+        self.messages.insert(message.message_id, message.into());
         Ok(())
+    }
+
+    /// The least amount a transfer must carry for the bridge to send one more
+    /// message: nothing while there is plenty of room.
+    pub(crate) fn bridge_floor(&self) -> u64 {
+        crate::tokenomics::pool_deposit::crowding_floor(
+            self.tally.bridge,
+            MAX_REGISTERED_MESSAGES - MAX_CARRIED_MESSAGES,
+        )
     }
 
     #[must_use]
     pub fn get(&self, message_id: &MessageId) -> Option<&CrossDomainMessage> {
-        self.messages.get(message_id)
-    }
-
-    pub(crate) fn remove(&mut self, message_id: &MessageId) -> Option<CrossDomainMessage> {
-        self.messages.remove(message_id)
+        self.messages.get(message_id).map(|message| &**message)
     }
 
     #[must_use]
@@ -145,16 +238,22 @@ impl CrossDomainMessageRegistry {
         self.messages.is_empty()
     }
 
+    /// Whether every message is filed under its own id, which the root takes
+    /// from the row.
+    pub(crate) fn filed_by_id(&self) -> bool {
+        self.messages.iter().all(|(id, row)| row.message_id == *id)
+    }
+
     pub fn messages(&self) -> impl Iterator<Item = &CrossDomainMessage> {
-        self.messages.values()
+        self.messages.values().map(|message| &**message)
     }
 
     #[must_use]
     pub fn root(&self) -> Hash32 {
-        let leaves: Vec<Hash32> = self
-            .messages
-            .values()
-            .map(|msg| {
+        // The leaf of a message is kept with it, so a block hashes only the
+        // messages it brought.
+        let leaves = self.messages.par_map(|_, held| {
+            held.root_of(|msg| {
                 let kind = msg.kind.as_bytes();
                 let mut corr_tag = Vec::with_capacity(33);
                 match msg.correlation_id {
@@ -188,7 +287,7 @@ impl CrossDomainMessageRegistry {
                     &[qclass_tag],
                 ])
             })
-            .collect();
+        });
         crate::settlement::commitment_tree::merkle_root(&leaves)
     }
 }
@@ -227,6 +326,69 @@ mod tests {
 
     fn make_message(nonce: u64) -> CrossDomainMessage {
         CrossDomainMessage::new(params(nonce))
+    }
+
+    /// A domain message from `source`, sent by its own numbered sender.
+    fn carried(source: u32, sender: u64) -> CrossDomainMessage {
+        let mut address = [0xC0; 32];
+        for (slot, byte) in address.iter_mut().zip(sender.to_le_bytes()) {
+            *slot = byte;
+        }
+        CrossDomainMessage::new(CrossDomainMessageParams {
+            source_domain: source,
+            target_domain: 1,
+            sender: Address::from(address),
+            kind: MessageKind::Custom(b"note".to_vec()),
+            ..params(sender)
+        })
+    }
+
+    /// Domains that filled their half of the registry close neither the
+    /// bridge nor the domains that hold little, and what expires makes room.
+    #[test]
+    fn a_registry_full_of_domain_messages_takes_transfers_and_other_domains() {
+        let mut registry = CrossDomainMessageRegistry::new();
+        for sender in 0..MAX_CARRIED_MESSAGES as u64 {
+            registry.insert(carried(2, sender)).expect("room is left");
+        }
+        let one_more = MAX_CARRIED_MESSAGES as u64;
+        let refused = registry
+            .insert(carried(2, one_more))
+            .expect_err("the domain holds more than its share");
+        assert!(refused.contains("domain 2"), "{refused}");
+        for sender in 0..SOURCE_SHARE as u64 {
+            registry.insert(carried(3, sender)).expect("its share");
+        }
+        assert!(registry.insert(carried(3, one_more)).is_err());
+        registry.insert(make_message(1)).expect("a transfer");
+
+        // The counts are derived: a stored registry reads back with them.
+        let stored = serde_json::to_string(&registry).unwrap();
+        let mut restored: CrossDomainMessageRegistry = serde_json::from_str(&stored).unwrap();
+        assert_eq!(restored.root(), registry.root());
+        assert!(restored.insert(carried(3, one_more)).is_err());
+        assert_eq!(restored.prune_expired(200, 0), registry.len());
+        restored.insert(carried(3, one_more)).expect("room again");
+    }
+
+    /// The source domain says who sent a message, so a domain that writes
+    /// another account's address does not spend that account's room.
+    #[test]
+    fn a_domain_cannot_use_up_the_room_of_an_account_elsewhere() {
+        let mut registry = CrossDomainMessageRegistry::new();
+        let owner = test_addr_from_byte(1);
+        for nonce in 0..MAX_MESSAGES_PER_SENDER as u64 {
+            let posing = CrossDomainMessage::new(CrossDomainMessageParams {
+                source_domain: 9,
+                sender: owner,
+                kind: MessageKind::Custom(b"note".to_vec()),
+                ..params(nonce)
+            });
+            registry.insert(posing).expect("room is left");
+        }
+        let lock = make_message(0);
+        assert_eq!(lock.sender, owner);
+        registry.insert(lock).expect("the owner's lock has room");
     }
 
     /// A message with a zero sender, a zero payload or an oversized
@@ -336,42 +498,6 @@ mod tests {
         registry.insert(fresh).unwrap();
         let dropped = registry.prune_expired(100_000, 1_000);
         assert_eq!(dropped, 1);
-        assert_eq!(registry.len(), 1);
-    }
-
-    /// A horizon the submitter chooses must not buy immortality.
-    ///
-    /// `expiry_height` and `source_height` come from whoever built the
-    /// message, so without a lifetime bound a row declaring `u64::MAX` is
-    /// retained at every reachable height and the sweep bounds nothing. The
-    /// declared-but-unreachable horizon is treated as already expired.
-    #[test]
-    fn a_message_declaring_an_immortal_horizon_is_pruned() {
-        let mut registry = CrossDomainMessageRegistry::new();
-        let mut immortal = make_message(3);
-        immortal.expiry_height = u64::MAX;
-        immortal.message_id = immortal.calculate_message_id();
-        registry.insert(immortal).unwrap();
-        assert_eq!(registry.len(), 1);
-
-        // At the current height the row is neither expired nor beyond its
-        // retention window, yet it is dropped: its declared horizon is past
-        // the farthest height the registry will ever keep a row for.
-        let dropped = registry.prune_expired(1_000, 1_000);
-        assert_eq!(dropped, 1, "a u64::MAX horizon must not be immortal");
-        assert!(registry.is_empty());
-    }
-
-    /// The bound is a horizon, not a blanket drop: a message whose declared
-    /// expiry sits inside the maximum lifetime is still kept while it lives.
-    #[test]
-    fn a_horizon_inside_the_lifetime_bound_is_still_retained() {
-        let mut registry = CrossDomainMessageRegistry::new();
-        let mut far = make_message(4);
-        far.expiry_height = MAX_MESSAGE_LIFETIME_BLOCKS - 1;
-        far.message_id = far.calculate_message_id();
-        registry.insert(far).unwrap();
-        assert_eq!(registry.prune_expired(1_000, 1_000), 0);
         assert_eq!(registry.len(), 1);
     }
 

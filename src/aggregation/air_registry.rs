@@ -29,7 +29,7 @@ use super::programs::pcs_claim::{
 use crate::domain::types::{DomainId, Hash32};
 
 /// Maximum serialized size of `BudAirAuxData` inside `VerifyStarkTx::air_aux_data`.
-pub const MAX_BUD_AIR_AUX_BYTES: u64 = 1024 * 1024;
+const MAX_BUD_AIR_AUX_BYTES: u64 = 1024 * 1024;
 /// Maximum `BudVM` instruction words accepted in `BudAirAuxData::program`.
 const MAX_BUD_AIR_PROGRAM_WORDS: usize = 65_536;
 /// Maximum opened extension elements allowed in a single opened trace row or quotient chunk.
@@ -221,7 +221,7 @@ fn decode_bud_air_aux(bytes: &[u8]) -> Result<BudAirAuxData, AirVerifyError> {
 }
 
 /// Built-in evaluator for the `BudZKVM` virtual machine AIR (`BudAir`).
-pub struct BudAirEvaluator;
+pub(crate) struct BudAirEvaluator;
 
 impl AirAlgebraEvaluator for BudAirEvaluator {
     fn air_id(&self) -> AirId {
@@ -270,7 +270,7 @@ impl AirAlgebraEvaluator for BudAirEvaluator {
 }
 
 /// Built-in evaluator for the 23-column recursive fold AIR (`AggFoldAir`).
-pub struct AggFoldAirEvaluator;
+pub(crate) struct AggFoldAirEvaluator;
 
 impl AirAlgebraEvaluator for AggFoldAirEvaluator {
     fn air_id(&self) -> AirId {

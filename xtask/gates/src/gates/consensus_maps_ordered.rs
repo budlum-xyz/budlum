@@ -856,12 +856,11 @@ pub fn run(root: &Path) -> Result<String, String> {
     }
     let mut msg = String::from("FAIL: a hashing function iterates an unordered collection:\n");
     for f in &findings {
-        writeln!(
+        let _ = writeln!(
             msg,
             "  {}:{}  fn {}() iterates {}: {}<..>",
             f.path, f.line, f.fname, f.field, f.kind
-        )
-        .expect("writing to a String cannot fail");
+        );
     }
     msg.push_str(
         "\nHashMap/HashSet iteration order comes from a per-process random seed, so\n\

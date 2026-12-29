@@ -86,7 +86,7 @@
 //! successor that descends from a different parent refutes its predecessor
 //! (`IntakeState::adjudicate_ancestry`, `ExternalDomainTx::ChallengeAncestry`)
 //! only where the adapter binds a parent hash (`attested_parent`: Bitcoin SPV,
-//! BitVM, Casper FFG, Ethereum, Mysticeti, HotStuff, Aptos Jolteon, Simplex,
+//! `BitVM`, Casper FFG, Ethereum, Mysticeti, `HotStuff`, Aptos Jolteon, Simplex,
 //! NEAR Doomslug, Stellar SCP, Tendermint and the Mina recursive chain, each read back only from
 //! evidence the adapter re-verifies) and the predecessor is not work backed. A proof-of-work
 //! predecessor is refused on purpose: the successor is one block longer than
@@ -146,7 +146,6 @@ pub mod mysticeti_dag;
 pub mod near_doomslug;
 pub mod nipopow;
 pub mod ouroboros_mithril;
-pub mod phase_a_dual;
 pub mod polkadot_grandpa;
 pub mod pospace_vdf;
 pub mod profile;
@@ -161,6 +160,7 @@ pub mod simplex_bft;
 pub mod slot_validity;
 pub mod solana_tower_bft;
 pub mod spec;
+pub mod stark_admission;
 pub mod stark_validity_rollup;
 pub mod stellar_fba;
 pub mod tendermint;
@@ -170,19 +170,17 @@ pub mod work_reorg;
 pub mod zkvm_proof;
 
 pub use aptos_jolteon_bft::{
-    encode_jolteon_evidence, jolteon_tc_sign_bytes, jolteon_vote_sign_bytes,
-    verify_jolteon_equivocation, AptosJolteonAdapter, JolteonBlock, JolteonEquivocationProof,
-    JolteonQuorumCert, JolteonTimeoutCert, JolteonTwoChainEvidence, JolteonValidator,
-    JolteonValidatorSig, PinnedJolteonEpochState, APTOS_JOLTEON_ADAPTER_NAME,
+    encode_jolteon_evidence, verify_jolteon_equivocation, AptosJolteonAdapter, JolteonBlock,
+    JolteonEquivocationProof, JolteonQuorumCert, JolteonTimeoutCert, JolteonTwoChainEvidence,
+    JolteonValidator, JolteonValidatorSig, PinnedJolteonEpochState, APTOS_JOLTEON_ADAPTER_NAME,
 };
 pub use auxpow_pop::{
     AuxPowPopAdapter, PinnedAuxPowAnchor, PopAnchorSigner, PopEquivocationProof, U256Bytes,
 };
 pub use babylon_eots::{
-    epoch_vote_message, BabylonEotsAdapter, BtcCheckpoint, BtcWeakSubjectivityAnchor,
-    EotsEquivocationProof, EotsEvidence, EotsPublicKey, EotsVote, PostQuantumHalf,
-    DEFAULT_REQUIRED_BTC_CONFIRMATIONS, EVIDENCE_VERSION as EOTS_EVIDENCE_VERSION,
-    SCHNORR_PUBLIC_KEY_LEN, SCHNORR_SIGNATURE_LEN,
+    BabylonEotsAdapter, BtcCheckpoint, BtcWeakSubjectivityAnchor, EotsEquivocationProof,
+    EotsEvidence, EotsPublicKey, EotsVote, PostQuantumHalf, DEFAULT_REQUIRED_BTC_CONFIRMATIONS,
+    EVIDENCE_VERSION as EOTS_EVIDENCE_VERSION,
 };
 pub use based_preconf::{BasedPreconfAdapter, BasedPreconfValidator, PinnedBasedPreconfCommittee};
 pub use bitcoin_spv::{
@@ -190,27 +188,23 @@ pub use bitcoin_spv::{
     MAX_FUTURE_SECONDS, MAX_HEADERS, REQUIRED_DEPTH,
 };
 pub use bitvm_covenant::{
-    cumulative_difficulty_bits, decode_bitvm_evidence, encode_bitvm_evidence,
-    evaluate_chunk_transition, expand_compact_bits, hash_trace_merkle_node, verify_disprove_script,
-    BitVmCovenantAdapter, BitVmCovenantEvidence, BitVmPegClaim, DisproveScriptProof, MerkleStep,
-    PinnedBitVmAnchor, TraceChunkStep, BITVM_CHUNK_LEAF_TAG, BITVM_CHUNK_NODE_TAG, BITVM_CLAIM_TAG,
-    BITVM_COVENANT_ADAPTER_NAME, BITVM_EVIDENCE_VERSION, BITVM_STEP_TRANSITION_TAG,
-    MIN_SAFE_POW_CONFIRMATIONS, POW_HEADER_LEN,
+    encode_bitvm_evidence, verify_disprove_script, BitVmCovenantAdapter, BitVmCovenantEvidence,
+    BitVmPegClaim, DisproveScriptProof, MerkleStep, PinnedBitVmAnchor, TraceChunkStep,
+    BITVM_COVENANT_ADAPTER_NAME,
 };
 pub use casper_ffg::{
     encode_ffg_payload, verify_ffg_slashing_evidence, CasperFfgAdapter, FfgEquivocationProof,
     FfgSlashingKind, FfgValidator, FfgVote, PinnedFfgCommittee, CASPER_FFG_ADAPTER_NAME,
-    CASPER_FFG_VOTE_TAG, FFG_EVIDENCE_VERSION,
 };
 pub use chain_key_ni_dkg::{
-    compute_nidkg_transcript_digest, cup_signing_digest, delegation_signing_digest,
-    encode_chain_key_evidence, ChainKeyCatchUpPackage, ChainKeyEvidenceBundle,
-    ChainKeyNiDkgAdapter, ChainKeySubnetDelegation, PinnedChainKeyRoot, CHAIN_KEY_ADAPTER_NAME,
+    compute_nidkg_transcript_digest, encode_chain_key_evidence, ChainKeyCatchUpPackage,
+    ChainKeyEvidenceBundle, ChainKeyNiDkgAdapter, ChainKeySubnetDelegation, PinnedChainKeyRoot,
+    CHAIN_KEY_ADAPTER_NAME,
 };
 pub use dag_bft::{BullsharkDagAdapter, DagBftValidator, PinnedDagCommittee};
 pub use domain_bridge::{
     decode_external_evidence, encode_external_evidence, ExternalDomainFinalityBridge,
-    EXTERNAL_DOMAIN_FINALITY_ADAPTER, MAX_EXTERNAL_EVIDENCE_BYTES,
+    EXTERNAL_DOMAIN_FINALITY_ADAPTER,
 };
 pub use ethereum::{
     bits_for, epoch_of_slot, has_supermajority, minimum_signers, parse_update, participation,
@@ -241,11 +235,10 @@ pub use hotstuff::{
     HotStuffThreeChainAdapter, HotStuffTimeoutCertificate, HotStuffTimeoutVote, HotStuffValidator,
     HotStuffVoteSig, PinnedHotStuffCommittee,
 };
-pub(crate) use intake::live_policy_clock;
+pub(crate) use intake::clocked_policy;
 pub use intake::{
     AdapterSpec, ContradictionSlashOutcome, IntakeEntry, IntakeError, IntakeState,
     PendingForkSchedule, RegistrationRequest, ScheduledForkChallenge,
-    FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS,
 };
 pub use intake_guard::{ContradictedClaim, DomainGuardRecord, IntakeGuard, IntakeGuardError};
 pub use intake_quorum::{
@@ -254,24 +247,21 @@ pub use intake_quorum::{
 };
 pub use mina_recursive::{PinnedSuccinctGenesis, SuccinctRecursiveAdapter};
 pub use mysticeti_dag::{
-    decode_mysticeti_evidence, encode_mysticeti_evidence, verify_mysticeti_equivocation,
-    MysticetiAnchorCommitment, MysticetiDagAdapter, MysticetiEquivocationProof, MysticetiMember,
-    MysticetiVertex, MysticetiWaveEvidence, PinnedMysticetiCommittee, MYSTICETI_COMMITMENT_TAG,
-    MYSTICETI_DAG_ADAPTER_NAME, MYSTICETI_EVIDENCE_VERSION, MYSTICETI_VERTEX_TAG,
-    MYSTICETI_WAVE_ROUNDS,
+    encode_mysticeti_evidence, verify_mysticeti_equivocation, MysticetiAnchorCommitment,
+    MysticetiDagAdapter, MysticetiEquivocationProof, MysticetiMember, MysticetiVertex,
+    MysticetiWaveEvidence, PinnedMysticetiCommittee, MYSTICETI_DAG_ADAPTER_NAME,
 };
 pub use near_doomslug::{
     advance_near_epoch, verify_near_approval_slash, NearBlockProducer, NearDoomslugAdapter,
     PinnedNearEpoch,
 };
 pub use nipopow::{
-    best_superchain_score, superblock_level, InterlinkHop, InterlinkMerkleStep, NipopowAdapter,
-    NipopowEvidence, NipopowHeader, PinnedNipopowGenesis,
+    superblock_level, InterlinkHop, InterlinkMerkleStep, NipopowAdapter, NipopowEvidence,
+    NipopowHeader, PinnedNipopowGenesis,
 };
 pub use ouroboros_mithril::{
-    mithril_certificate_message, mithril_threshold, praos_vote_message, proof_of_equivocation,
-    EpochSigner, EpochStake, MithrilEvidence, MithrilSignature, OuroborosMithrilAdapter,
-    PinnedPraosEpochs, PraosEquivocationProof, PraosSlotProof,
+    proof_of_equivocation, EpochSigner, EpochStake, MithrilEvidence, MithrilSignature,
+    OuroborosMithrilAdapter, PinnedPraosEpochs, PraosEquivocationProof, PraosSlotProof,
     EVIDENCE_VERSION as PRAOS_EVIDENCE_VERSION,
 };
 pub use pospace_vdf::{
@@ -312,15 +302,14 @@ pub use spec::{
     TimeUnit, TrustModel, VerificationPolicy,
 };
 pub use stark_validity_rollup::{
-    advance_stark_rollup_anchor, batch_binding_context_words, compute_batch_da_binding,
-    compute_forced_queue_head, compute_state_diff_root, encode_stark_rollup_evidence,
+    advance_stark_rollup_anchor, batch_binding_sender_words, encode_stark_rollup_evidence,
     ContractStateDiff, ForcedInclusionEntry, PinnedStarkRollupConfig, StarkRollupBatchHeader,
     StarkRollupEvidence, StarkValidityRollupAdapter,
 };
 pub use stellar_fba::{PinnedScpTier, ScpQuorumSet, ScpValidatorNode, StellarScpAdapter};
 pub use tendermint::{
-    quorum_threshold, validator_address_of, validator_set_commitment, validator_set_hash,
-    vote_sign_bytes, PinnedTendermintAnchor, TendermintCommitEvidence, TendermintFinalityAdapter,
+    quorum_threshold, validator_set_commitment, validator_set_hash, vote_sign_bytes,
+    PinnedTendermintAnchor, TendermintCommitEvidence, TendermintFinalityAdapter,
     TendermintSignature, TendermintValidator,
 };
 pub use ton_catchain::{PinnedTonMasterchainAnchor, TonCatchainAdapter, TonValidator};
@@ -427,7 +416,7 @@ mod tests {
         v.submitter = addr(2);
         assert_ne!(v.digest(), digest, "submitter is not covered");
 
-        let mut v = base.clone();
+        let mut v = base;
         v.payload = vec![1, 2, 4];
         assert_ne!(v.digest(), digest, "payload is not covered");
     }
@@ -618,6 +607,10 @@ mod tests {
         assert!(
             !report.admitted,
             "an adapter that refuses everything must not be admitted"
+        );
+        assert!(
+            report.probes.is_empty(),
+            "the exam ends at the golden sample; no probe is paid for after it"
         );
     }
 
@@ -1428,7 +1421,7 @@ mod tests {
             // The ethereum-sync evidence format is v2.
             evidence_version: 2,
             network: "testnet".to_string(),
-            payload: payload.clone(),
+            payload,
             declared_height: finalized_slot,
             declared_root: [0xcc; 32],
             submitter: addr(1),

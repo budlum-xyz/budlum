@@ -61,7 +61,7 @@ fn fixture() -> RealChainFixture {
         env!("CARGO_MANIFEST_DIR"),
         "/config/fixtures/real-chain.json"
     ));
-    serde_json::from_str(raw).expect("real-chain.json parse edilemeli")
+    serde_json::from_str(raw).expect("real-chain.json must parse")
 }
 
 fn from_hex(s: &str) -> Vec<u8> {
@@ -178,7 +178,7 @@ fn eth_header_hash_matches_real_mainnet_blocks() {
         // hash = keccak256(raw). This test verifies both our RLP encoder and
         // the decoder against the real chain hash.
         let decoded = crate::cross_domain::evm::header::decode_header(&rlp_bytes)
-            .unwrap_or_else(|e| panic!("{}: decode_header reddetti: {e}", h.name));
+            .unwrap_or_else(|e| panic!("{}: decode_header refused it: {e}", h.name));
         assert_eq!(
             hex::encode(decoded.hash),
             h.expected_hash,

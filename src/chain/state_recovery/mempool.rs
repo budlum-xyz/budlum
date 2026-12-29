@@ -21,11 +21,11 @@ use std::collections::BTreeMap;
 use crate::core::transaction::Transaction;
 
 /// Transactions kept at most.
-pub const MAX_STASHED_TXS: usize = 10_000;
+pub(crate) const MAX_STASHED_TXS: usize = 10_000;
 /// Bytes kept at most, over the transport measure of a transaction.
-pub const MAX_STASHED_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_STASHED_BYTES: usize = 64 * 1024 * 1024;
 /// Heights after which a stashed transaction is dropped as stale.
-pub const STASH_TTL_HEIGHTS: u64 = 10_000;
+pub(crate) const STASH_TTL_HEIGHTS: u64 = 10_000;
 
 #[derive(Debug, Clone)]
 struct Stashed {
@@ -124,7 +124,7 @@ impl RecoveryMempool {
 
     /// Empty the store for re-broadcast at `current_height`: the transactions
     /// the canonical chain does not contain (`is_confirmed` says which it
-    /// does) and that are not older than [`STASH_TTL_HEIGHTS`]. Everything
+    /// does) and that are not older than `STASH_TTL_HEIGHTS`. Everything
     /// else is dropped.
     pub fn take_unconfirmed(
         &mut self,

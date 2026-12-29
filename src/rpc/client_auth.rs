@@ -134,7 +134,7 @@ fn read_api_key(path: &Path) -> Result<String, String> {
     if key.is_empty() {
         return Err(format!("RPC key file {} is empty", path.display()));
     }
-    if key.chars().any(|c| c.is_control()) {
+    if key.chars().any(char::is_control) {
         return Err(format!(
             "RPC key file {} holds a control character; a header value cannot carry one",
             path.display()

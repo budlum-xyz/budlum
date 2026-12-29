@@ -459,6 +459,21 @@ pub fn admit_observed(
     } else {
         false
     };
+    if !golden_verified {
+        // Nothing a probe shows about an adapter that refuses its own sample
+        // is worth the work, and the chain runs this for whoever asks.
+        return (
+            AdmissionReport {
+                adapter_version: descriptor.adapter_version,
+                evidence_version,
+                golden_verified,
+                probes: Vec::new(),
+                probe_commitment,
+                admitted: false,
+            },
+            observed,
+        );
+    }
     let bad_version = first_undeclared_version(accepted);
     let refuses_undeclared_version = bad_version.is_some_and(|bad_ver| {
         let mut wrong_ver = golden.clone();
@@ -477,7 +492,7 @@ pub fn admit_observed(
         adapter_version: descriptor.adapter_version,
         evidence_version,
         golden_verified,
-        admitted: golden_verified && refuses_undeclared_version && all_passed && !probes.is_empty(),
+        admitted: refuses_undeclared_version && all_passed && !probes.is_empty(),
         probes,
         probe_commitment,
     };

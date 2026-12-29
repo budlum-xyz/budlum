@@ -117,14 +117,14 @@ async fn test_chaos_v2_heavy_load_under_pressure() {
     );
     let mismatches: Vec<_> = live_accounts
         .iter()
-        .filter(|(k, a)| match bc2.state.accounts.get(*k) {
+        .filter(|(k, a)| match bc2.state.accounts.get(k) {
             Some(b) => b.balance != a.balance || b.nonce != a.nonce,
             None => true,
         })
         .collect();
     if !mismatches.is_empty() {
         for (k, a) in mismatches.iter().take(3) {
-            let rb = bc2.state.accounts.get(*k).map(|b| (b.balance, b.nonce));
+            let rb = bc2.state.accounts.get(k).map(|b| (b.balance, b.nonce));
             eprintln!(
                 "REPLAY MISMATCH {:?}: live=(bal {}, nonce {}) replayed={:?}",
                 k, a.balance, a.nonce, rb
@@ -190,7 +190,7 @@ async fn test_chaos_v2_differential_vm_oracle() {
                 inst(Opcode::Halt, 0, 0, 0, 0),
             ];
             let bytecode: Vec<u8> = program.iter().flat_map(|i| i.to_le_bytes()).collect();
-            let receipt = ZkVmExecutor::execute_bytecode(
+            let receipt = ZkVmExecutor::execute_for_block(
                 &bytecode,
                 1_000_000,
                 crate::execution::zkvm::TxContext::default(),

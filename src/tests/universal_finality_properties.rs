@@ -289,7 +289,6 @@ fn finality_verifier_contracts_carry_no_privileged_admin_or_owner_doors() {
         "external-domain/BudlumFinalityVerifier.sol",
         "object-layer/BudlumFinalityVerifier.sol",
         "lib/BudlumHash.sol",
-        "lib/BudlumStateReader.sol",
     ];
     let forbidden = [
         "onlyOwner",
@@ -558,7 +557,7 @@ fn output_composer_attested_verifies_uer_batch_synchronous_steps_and_rejects_for
 
     let plan = OutputCompositionPlan {
         plan_id: String::from("sync-evm-wasm-v1"),
-        steps: vec![evm_step.clone(), wasm_step.clone()],
+        steps: vec![evm_step, wasm_step],
         bindings: vec![OutputBinding {
             from_step: String::from("evm_leg"),
             selector: OutputSelector::TypedField {
@@ -581,19 +580,34 @@ fn output_composer_attested_verifies_uer_batch_synchronous_steps_and_rejects_for
     attestations.insert(
         String::from("wasm_leg"),
         StepReceiptAttestation::UerBatch {
-            inclusion: Box::new(p1.clone()),
+            inclusion: Box::new(p1),
             batch_root,
         },
     );
+
+    let known_roots = std::collections::BTreeSet::from([(1, batch_root)]);
 
     let attested = OutputComposer::compose_attested(
         &plan,
         AtomicityClass::SingleBlockSynchronous,
         &attestations,
+        &known_roots,
     )
     .expect("synchronous UER-attested composition must succeed");
     assert_eq!(attested.atomicity, AtomicityClass::SingleBlockSynchronous);
     assert_ne!(attested.attestation_root, [0u8; 32]);
+
+    // A batch root the caller does not know, or knows for another domain, is
+    // the prover's word and attests nothing.
+    for roots in [Vec::new(), vec![(2, batch_root)]] {
+        assert!(OutputComposer::compose_attested(
+            &plan,
+            AtomicityClass::SingleBlockSynchronous,
+            &attestations,
+            &roots.into_iter().collect(),
+        )
+        .is_err());
+    }
 
     // Tampering with return_data without matching UER receipt fails closed.
     let mut forged_plan = plan.clone();
@@ -605,6 +619,7 @@ fn output_composer_attested_verifies_uer_batch_synchronous_steps_and_rejects_for
             &forged_plan,
             AtomicityClass::SingleBlockSynchronous,
             &attestations,
+            &known_roots
         )
         .is_err(),
         "forged return_data disagreeing with UER output_digest must be rejected"
@@ -622,7 +637,8 @@ fn output_composer_attested_verifies_uer_batch_synchronous_steps_and_rejects_for
     assert!(OutputComposer::compose_attested(
         &plan,
         AtomicityClass::SingleBlockSynchronous,
-        &partial
+        &partial,
+        &known_roots
     )
     .is_err());
 }
@@ -700,25 +716,44 @@ fn output_composer_attested_enforces_external_two_phase_and_compensating_async_c
         },
     );
 
+    let known_roots = std::collections::BTreeSet::from([(10, root_a), (20, root_b)]);
+
+    // A tree the prover built itself attests nothing.
+    assert!(OutputComposer::compose_attested(
+        &plan,
+        AtomicityClass::FinalityBoundTwoPhase,
+        &two_phase,
+        &std::collections::BTreeSet::from([(10, root_a), (20, root_a)]),
+    )
+    .is_err());
+
     // External Merkle proofs cannot claim SingleBlockSynchronous atomicity.
     assert!(OutputComposer::compose_attested(
         &plan,
         AtomicityClass::SingleBlockSynchronous,
-        &two_phase
+        &two_phase,
+        &known_roots
     )
     .is_err());
 
     // FinalityBoundTwoPhase succeeds.
-    let res_2pc =
-        OutputComposer::compose_attested(&plan, AtomicityClass::FinalityBoundTwoPhase, &two_phase)
-            .expect("two-phase external attestation passes");
+    let res_2pc = OutputComposer::compose_attested(
+        &plan,
+        AtomicityClass::FinalityBoundTwoPhase,
+        &two_phase,
+        &known_roots,
+    )
+    .expect("two-phase external attestation passes");
     assert_eq!(res_2pc.atomicity, AtomicityClass::FinalityBoundTwoPhase);
 
     // CompensatingAsync rejects missing compensation_commitment.
-    assert!(
-        OutputComposer::compose_attested(&plan, AtomicityClass::CompensatingAsync, &two_phase)
-            .is_err()
-    );
+    assert!(OutputComposer::compose_attested(
+        &plan,
+        AtomicityClass::CompensatingAsync,
+        &two_phase,
+        &known_roots
+    )
+    .is_err());
 
     // With explicit non-zero compensation commitments, CompensatingAsync succeeds.
     let mut comp = BTreeMap::new();
@@ -744,9 +779,13 @@ fn output_composer_attested_enforces_external_two_phase_and_compensating_async_c
             compensation_commitment: Some([0xbb; 32]),
         },
     );
-    let res_async =
-        OutputComposer::compose_attested(&plan, AtomicityClass::CompensatingAsync, &comp)
-            .expect("compensating async passes");
+    let res_async = OutputComposer::compose_attested(
+        &plan,
+        AtomicityClass::CompensatingAsync,
+        &comp,
+        &known_roots,
+    )
+    .expect("compensating async passes");
     assert_eq!(res_async.atomicity, AtomicityClass::CompensatingAsync);
     assert_ne!(res_2pc.attestation_root, res_async.attestation_root);
 }
@@ -812,11 +851,12 @@ fn offline_voucher_signature_profile_is_refused_outside_account_policy() {
 
     let payer = RootSecret::derive(&[0x31; 32], "")
         .expect("root")
-        .policy_account(0, 0, 0, DeviceRow::TestFast, 0)
+        .policy_account(0, 0, 0, &[0; 32], DeviceRow::TestFast, 0)
         .expect("policy account");
     let mut payer_signer = payer.signer;
     let mut account = PreauthorizedSpendAccount {
         account_id: [0xaa; 32],
+        chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
         payer_policy_keys: payer_signer.keys().encode(),
         asset_id: [0xbb; 32],
         spend_cap_atoms: 1_000,
@@ -833,10 +873,18 @@ fn offline_voucher_signature_profile_is_refused_outside_account_policy() {
         signature: Vec::new(),
     };
     let digest = voucher.signing_payload();
-    let policy_signature = payer_signer
-        .sign(crate::crypto::ctx::TX_V9, &digest, 0, &[0x55; 32])
+    let address = payer.address;
+    voucher.signature = payer_signer
+        .sign_full(
+            crate::crypto::ctx::TX_V10,
+            account.chain_id,
+            &address,
+            &digest,
+            0,
+            true,
+            &[0x55; 32],
+        )
         .expect("a normal account-policy transaction signature is allowed");
-    voucher.signature = policy_signature.encode();
 
     // A valid account-policy signature cannot be replayed as an offline-voucher
     // signature under a different application role/context.
@@ -873,11 +921,12 @@ fn an_honest_voucher_settles_offline_and_an_expired_or_zero_identity_one_is_refu
     let registry = crate::crypto::scheme::SchemeStatusRegistry::genesis();
     let payer = RootSecret::derive(&[0x32; 32], "")
         .expect("root")
-        .policy_account(0, 0, 0, DeviceRow::TestFast, 0)
+        .policy_account(0, 0, 0, &[0; 32], DeviceRow::TestFast, 0)
         .expect("policy account");
     let mut payer_signer = payer.signer;
     let account = PreauthorizedSpendAccount {
         account_id: [0xaa; 32],
+        chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
         payer_policy_keys: payer_signer.keys().encode(),
         asset_id: [0xbb; 32],
         spend_cap_atoms: 1_000,
@@ -885,12 +934,21 @@ fn an_honest_voucher_settles_offline_and_an_expired_or_zero_identity_one_is_refu
         valid_until_unix_secs: 2_000,
         used_nonces: BTreeSet::new(),
     };
+    let address = payer.address;
+    let chain_id = account.chain_id;
     let mut sign = |mut voucher: SignedOfflineVoucher, leaf: u32| {
         let digest = voucher.signing_payload();
         voucher.signature = payer_signer
-            .sign(OFFLINE_VOUCHER_CTX, &digest, leaf, &[0x56; 32])
-            .expect("the offline voucher context is registered")
-            .encode();
+            .sign_full(
+                OFFLINE_VOUCHER_CTX,
+                chain_id,
+                &address,
+                &digest,
+                leaf,
+                true,
+                &[0x56; 32],
+            )
+            .expect("the offline voucher context is registered");
         voucher
     };
     let honest = sign(
@@ -907,6 +965,12 @@ fn an_honest_voucher_settles_offline_and_an_expired_or_zero_identity_one_is_refu
 
     // The control: the same voucher verifies inside its window.
     assert_eq!(honest.verify_offline(&account, &registry, 1_500), Ok(()));
+    // The signature is bound to the escrow's chain.
+    let mut other_chain = account.clone();
+    other_chain.chain_id += 1;
+    assert!(honest
+        .verify_offline(&other_chain, &registry, 1_500)
+        .is_err());
 
     // Past the voucher's own deadline, and past the account's.
     assert!(matches!(
@@ -944,7 +1008,7 @@ fn an_honest_voucher_settles_offline_and_an_expired_or_zero_identity_one_is_refu
         },
         PreauthorizedSpendAccount {
             asset_id: [0u8; 32],
-            ..account.clone()
+            ..account
         },
     ] {
         assert!(matches!(
@@ -955,11 +1019,8 @@ fn an_honest_voucher_settles_offline_and_an_expired_or_zero_identity_one_is_refu
 }
 
 #[test]
-fn canonical_payment_request_uri_roundtrips_and_refund_registry_blocks_double_refund() {
-    use crate::unification::payment_router::{
-        universal_asset_id, DomainTokenBalance, PaymentRail, RefundIntent, RefundRegistry,
-        UniversalPaymentIntent, UniversalPaymentRequestUri, UniversalPaymentRouter,
-    };
+fn canonical_payment_request_uri_roundtrips() {
+    use crate::unification::payment_router::{universal_asset_id, UniversalPaymentRequestUri};
 
     let req = UniversalPaymentRequestUri {
         version: 1,
@@ -979,48 +1040,6 @@ fn canonical_payment_request_uri_roundtrips_and_refund_registry_blocks_double_re
     // Non-canonical query ordering or unknown keys must fail closed.
     assert!(UniversalPaymentRequestUri::decode_canonical("budlum:pay/v2?amount=1").is_err());
     assert!(UniversalPaymentRequestUri::decode_canonical(&format!("{encoded}&evil=1")).is_err());
-
-    let intent = UniversalPaymentIntent {
-        payer_id: [0x56; 32],
-        merchant_id: [0x12; 32],
-        nonce: 1,
-        target_domain: 1,
-        target_asset_id: universal_asset_id(1, b"USDC"),
-        target_amount: 25_000_000,
-        max_slippage_bps: 100,
-        deadline_unix_secs: 1_800_000_000,
-        invoice_hash: [0x34; 32],
-        rail: PaymentRail::OnChain,
-    };
-    let balances = vec![DomainTokenBalance {
-        domain_id: 1,
-        asset_id: intent.target_asset_id,
-        symbol: String::from("USDC"),
-        available_amount: intent.target_amount,
-    }];
-    let receipt = UniversalPaymentRouter::quote_payment(&intent, &balances, &[], 1_700_000_000)
-        .expect("canonical receipt");
-    let refund = RefundIntent {
-        original_intent_id: receipt.intent_id,
-        original_receipt_hash: receipt.receipt_hash,
-        merchant_id: [0x12; 32],
-        refund_recipient: [0x88; 32],
-        refund_amount: 25_000_000,
-        reason_code: 1,
-    };
-
-    let mut registry = RefundRegistry::default();
-    let mut over_refund = refund.clone();
-    over_refund.refund_amount = 25_000_001;
-    assert!(registry.record_refund(&receipt, &over_refund).is_err());
-
-    let rid = registry
-        .record_refund(&receipt, &refund)
-        .expect("first refund accepted");
-    assert_eq!(rid, refund.refund_id());
-
-    // Second refund against the same settled payment receipt must be rejected.
-    assert!(registry.record_refund(&receipt, &refund).is_err());
 }
 
 #[test]
@@ -1064,6 +1083,10 @@ fn storage_fabric_verifies_external_domain_proofs_and_blocks_strength_inflation(
     let ar_root = build_storage_domain_commitment_root(&leaves);
     let ar_proof = build_storage_domain_inclusion_proof(&leaves, 0).expect("arweave proof");
 
+    let bud_domain = StorageNetworkKind::Bud.default_domain_id();
+    let known_roots =
+        std::collections::BTreeSet::from([(ar_domain, ar_root), (bud_domain, [0x99; 32])]);
+
     let ar_replica = StorageReplica {
         network: StorageNetworkKind::Arweave,
         domain_id: ar_domain,
@@ -1083,6 +1106,7 @@ fn storage_fabric_verifies_external_domain_proofs_and_blocks_strength_inflation(
                 leaf_count: leaves.len(),
                 proof: ar_proof.clone(),
             },
+            &known_roots,
         )
         .expect("verified Arweave Merkle replica accepted");
 
@@ -1100,6 +1124,7 @@ fn storage_fabric_verifies_external_domain_proofs_and_blocks_strength_inflation(
                 leaf_count: leaves.len(),
                 proof: ar_proof,
             },
+            &known_roots,
         )
         .is_err());
 
@@ -1124,6 +1149,7 @@ fn storage_fabric_verifies_external_domain_proofs_and_blocks_strength_inflation(
             &StorageReplicaProof::DeclaredDealOnly {
                 deal_commitment: [0x22; 32],
             },
+            &known_roots,
         )
         .is_err());
 
@@ -1143,6 +1169,7 @@ fn storage_fabric_verifies_external_domain_proofs_and_blocks_strength_inflation(
             &StorageReplicaProof::ContentHashPreimage {
                 payload: b"wrong-bytes".to_vec(),
             },
+            &known_roots,
         )
         .is_err());
     fabric
@@ -1150,6 +1177,7 @@ fn storage_fabric_verifies_external_domain_proofs_and_blocks_strength_inflation(
             &digest,
             ipfs_replica,
             &StorageReplicaProof::ContentHashPreimage { payload },
+            &known_roots,
         )
         .expect("exact IPFS payload preimage accepted");
 
@@ -1162,6 +1190,21 @@ fn storage_fabric_verifies_external_domain_proofs_and_blocks_strength_inflation(
         available: true,
         latency_ms: 10,
     };
+    // Neither a root nobody verified nor one of another domain will do.
+    for root in [[0x98; 32], ar_root] {
+        assert!(fabric
+            .verify_and_attach_replica(
+                &digest,
+                bud_replica.clone(),
+                &StorageReplicaProof::BudCustody {
+                    data_shards: 4,
+                    parity_shards: 2,
+                    custody_merkle_root: root,
+                },
+                &known_roots,
+            )
+            .is_err());
+    }
     fabric
         .verify_and_attach_replica(
             &digest,
@@ -1171,6 +1214,7 @@ fn storage_fabric_verifies_external_domain_proofs_and_blocks_strength_inflation(
                 parity_shards: 2,
                 custody_merkle_root: [0x99; 32],
             },
+            &known_roots,
         )
         .expect("valid B.U.D. custody proof accepted");
 }
@@ -1238,6 +1282,34 @@ fn oracle_free_proof_carrying_liquidation_enforces_state_root_proofs_close_facto
         prove_position_health(&unhealthy, debt_domain, &certified_roots, &forged_obs).is_err(),
         "forged AMM reserve must fail state-root Merkle proof"
     );
+
+    // An epoch left out would hand its weight to the one before it.
+    let mut fourth = observations.clone();
+    if let Some(last) = fourth.last_mut() {
+        let leaf = reserve_observation_leaf(amm_domain, 500, 1_000, 2_000);
+        let leaves = [leaf, [5; 32]];
+        last.snapshot.epoch = 500;
+        last.snapshot.state_root = build_reserve_state_root(&leaves);
+        last.snapshot.proof = build_reserve_inclusion_proof(&leaves, 0).expect("reserve proof");
+        certified_roots.insert((amm_domain, 500), last.snapshot.state_root);
+    }
+    let gap = prove_position_health(&unhealthy, debt_domain, &certified_roots, &fourth)
+        .expect_err("a picked window is no average");
+    assert!(gap.to_string().contains("every epoch between"), "{gap}");
+
+    // The reserves of another market are not this market's price.
+    let mut mixed = observations.clone();
+    if let Some(last) = mixed.last_mut() {
+        let leaf = reserve_observation_leaf(11, 12, 1_000, 2_000);
+        let leaves = [leaf, [6; 32]];
+        last.domain_id = 11;
+        last.snapshot.state_root = build_reserve_state_root(&leaves);
+        last.snapshot.proof = build_reserve_inclusion_proof(&leaves, 0).expect("reserve proof");
+        certified_roots.insert((11, 12), last.snapshot.state_root);
+    }
+    let mix = prove_position_health(&unhealthy, debt_domain, &certified_roots, &mixed)
+        .expect_err("two markets are not one price");
+    assert!(mix.to_string().contains("mix the reserves"), "{mix}");
 
     // Collateral spread across domains B (20) and C (30).
     let legs = vec![
@@ -1357,7 +1429,7 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
 
     let mut owner = RootSecret::derive(&[0x61; 32], "")
         .expect("root")
-        .policy_account(0, 0, 0, DeviceRow::TestFast, 0)
+        .policy_account(0, 0, 0, &[0; 32], DeviceRow::TestFast, 0)
         .expect("policy account");
     let keys = owner.signer.keys().encode();
     let owned_addr = Address::from(owner.address);
@@ -1369,11 +1441,14 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
         linked_address_bytes: owned_addr.as_bytes().to_vec(),
     };
 
+    let no_roots = std::collections::BTreeMap::new();
+
     // 1. Unproven text record is NEVER Verified.
     let raw_card = evaluate_linked_account_evidence(
         &claim,
         &AccountOwnershipProof::UnprovenTextRecord,
         &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+        &no_roots,
     );
     assert_eq!(raw_card.status, EvidenceStatus::Unverified);
     raw_card.validate().expect("unverified card validates");
@@ -1381,33 +1456,77 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
     // An account-policy transaction signature cannot authorize an identity
     // link under a different ML-DSA-87 application role.
     let digest = claim.binding_digest();
+    let chain_id = crate::core::transaction::DEFAULT_CHAIN_ID;
+    let address = owner.address;
     let sig = owner
         .signer
-        .sign(crate::crypto::ctx::TX_V9, &digest, 0, &[0x88; 32])
+        .sign_full(
+            crate::crypto::ctx::TX_V10,
+            chain_id,
+            &address,
+            &digest,
+            0,
+            true,
+            &[0x88; 32],
+        )
         .expect("normal account-policy signing is allowed");
     let refused_card = evaluate_linked_account_evidence(
         &claim,
         &AccountOwnershipProof::BudlumPolicySignature {
+            chain_id,
             policy_keys: keys.clone(),
-            signature: sig.encode(),
+            signature: sig,
         },
         &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+        &no_roots,
     );
     assert_eq!(refused_card.status, EvidenceStatus::Unverified);
     refused_card
         .validate()
         .expect("refused card remains unverified");
 
+    // The owner's witness under the identity-link context is Verified, on
+    // its own chain only.
+    let link = owner
+        .signer
+        .sign_full(
+            crate::wallet::identity_profile::IDENTITY_ADDR_LINK_CTX,
+            chain_id,
+            &address,
+            &digest,
+            1,
+            true,
+            &[0x89; 32],
+        )
+        .expect("the identity-link context signs");
+    let proof = |chain_id| AccountOwnershipProof::BudlumPolicySignature {
+        chain_id,
+        policy_keys: keys.clone(),
+        signature: link.clone(),
+    };
+    let owned_card = evaluate_linked_account_evidence(
+        &claim,
+        &proof(chain_id),
+        &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+        &no_roots,
+    );
+    assert_eq!(owned_card.status, EvidenceStatus::Verified);
+    let other_chain_card = evaluate_linked_account_evidence(
+        &claim,
+        &proof(chain_id + 1),
+        &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+        &no_roots,
+    );
+    assert_eq!(other_chain_card.status, EvidenceStatus::Unverified);
+
     // Wrong subject_name invalidates the ownership proof fail-closed.
-    let mut stolen_claim = claim.clone();
+    let mut stolen_claim = claim;
     stolen_claim.subject_name = String::from("mallory.bud");
     let rejected_card = evaluate_linked_account_evidence(
         &stolen_claim,
-        &AccountOwnershipProof::BudlumPolicySignature {
-            policy_keys: keys,
-            signature: sig.encode(),
-        },
+        &proof(chain_id),
         &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+        &no_roots,
     );
     assert_eq!(rejected_card.status, EvidenceStatus::Unverified);
 
@@ -1424,6 +1543,8 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
     let root = build_external_attestation_root(&leaves);
     let proof = build_external_attestation_proof(&leaves, 0).expect("attestation proof");
 
+    let known_roots = std::collections::BTreeMap::from([(10, root)]);
+
     let ext_card = evaluate_linked_account_evidence(
         &eth_claim,
         &AccountOwnershipProof::ExternalDomainAttestation {
@@ -1435,6 +1556,7 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
             proof: proof.clone(),
         },
         &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+        &known_roots,
     );
     assert_eq!(ext_card.status, EvidenceStatus::Verified);
     ext_card
@@ -1454,6 +1576,26 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
             proof,
         },
         &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+        &known_roots,
     );
     assert_eq!(bad_ext.status, EvidenceStatus::Unverified);
+
+    // A tree the prover built itself is no evidence: its root is not one the
+    // verifier knows, or is known for another domain only.
+    for roots in [no_roots, std::collections::BTreeMap::from([(11, root)])] {
+        let own_tree = evaluate_linked_account_evidence(
+            &eth_claim,
+            &AccountOwnershipProof::ExternalDomainAttestation {
+                domain_id: 10,
+                finalized_state_root: root,
+                attestation_digest: att_digest,
+                leaf_index: 0,
+                leaf_count: leaves.len(),
+                proof: build_external_attestation_proof(&leaves, 0).expect("attestation proof"),
+            },
+            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+            &roots,
+        );
+        assert_eq!(own_tree.status, EvidenceStatus::Unverified);
+    }
 }

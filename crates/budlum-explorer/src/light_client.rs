@@ -26,10 +26,11 @@
 //! | epoch boundaries    | 149 MB/mo | 24.8 MB/mo | 12.4 MB/mo |
 //!
 //! Hence the decision: **the browser does not follow every header, only
-//! finalized epoch boundaries.** `EPOCH_LENGTH = 10`
-//! (`src/chain/blockchain.rs:54`), so one in ten. Verifying a state proof needs
-//! exactly one thing, that the root the proof binds to sits in a finalized
-//! header; the nine headers in between answer nothing about that.
+//! finalized epoch boundaries.** The length of an epoch belongs to the network
+//! ([`epoch_length_for_chain_id`]): the table above is for epochs of ten
+//! blocks, and mainnet's hundred make it ten times smaller. Verifying a state
+//! proof needs exactly one thing, that the root the proof binds to sits in a
+//! finalized header; the headers in between answer nothing about that.
 //!
 //! # What is not verified, stated plainly
 //!
@@ -48,9 +49,27 @@
 use crate::evidence::{Claim, Evidence, Strength};
 use sha2::{Digest, Sha256};
 
-/// Must match `src/chain/blockchain.rs:54`. If they diverge, epoch boundaries
-/// shift out from under everything that follows them.
-pub const EPOCH_LENGTH: u64 = 10;
+/// How many blocks an epoch of the network `chain_id` has, or `None` for a
+/// network this client does not know.
+///
+/// Must match `Network::consensus_params` in `src/core/chain_config.rs`; the
+/// `explorer-parity` gate compares the two. A client that counts epochs with
+/// another network's length refuses every honest header.
+#[must_use]
+pub const fn epoch_length_for_chain_id(chain_id: u64) -> Option<u64> {
+    match chain_id {
+        45260 => Some(100),
+        45261 => Some(50),
+        45262 => Some(10),
+        _ => None,
+    }
+}
+
+/// [`epoch_length_for_chain_id`], with the refusal spelled out.
+fn known_epoch_length(chain_id: u64) -> Result<u64, String> {
+    epoch_length_for_chain_id(chain_id)
+        .ok_or_else(|| format!("chain id {chain_id} is not a Budlum network this client knows"))
+}
 
 /// A followed header.
 ///
@@ -68,10 +87,11 @@ pub struct TrackedHeader {
 }
 
 impl TrackedHeader {
-    /// Is this header an epoch boundary?
+    /// Is this header an epoch boundary of a network whose epochs have
+    /// `epoch_length` blocks?
     #[must_use]
-    pub fn is_epoch_boundary(&self) -> bool {
-        self.index.is_multiple_of(EPOCH_LENGTH)
+    pub const fn is_epoch_boundary(&self, epoch_length: u64) -> bool {
+        epoch_length != 0 && self.index.is_multiple_of(epoch_length)
     }
 }
 
@@ -94,27 +114,37 @@ pub trait FinalitySource {
 pub struct HeaderStore {
     headers: Vec<TrackedHeader>,
     capacity: usize,
+    epoch_length: u64,
 }
 
 impl HeaderStore {
     /// Default capacity: 1024 epoch boundaries.
     ///
-    /// At six-second blocks an epoch is sixty seconds, so 1024 epochs is about
-    /// seventeen hours. The root a proof binds to is expected to fall inside
+    /// A mainnet epoch is a hundred blocks of six seconds, so 1024 epochs are
+    /// about seven days. The root a proof binds to is expected to fall inside
     /// that window; if it does not, the proof is stale and belongs rejected.
     pub const DEFAULT_CAPACITY: usize = 1024;
 
-    #[must_use]
-    pub fn new() -> Self {
-        Self::with_capacity(Self::DEFAULT_CAPACITY)
+    /// An empty store that follows the network `chain_id`.
+    ///
+    /// # Errors
+    ///
+    /// A network this client does not know.
+    pub fn new(chain_id: u64) -> Result<Self, String> {
+        Self::with_capacity(chain_id, Self::DEFAULT_CAPACITY)
     }
 
-    #[must_use]
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self {
+    /// As [`Self::new`], with room for `capacity` epoch boundaries.
+    ///
+    /// # Errors
+    ///
+    /// A network this client does not know.
+    pub fn with_capacity(chain_id: u64, capacity: usize) -> Result<Self, String> {
+        Ok(Self {
             headers: Vec::new(),
             capacity: capacity.max(1),
-        }
+            epoch_length: known_epoch_length(chain_id)?,
+        })
     }
 
     /// Accepts a header.
@@ -135,19 +165,20 @@ impl HeaderStore {
                 "header hash and state_root must both be non-empty and non-zero",
             ));
         }
-        if !header.is_epoch_boundary() {
+        let epoch_length = self.epoch_length;
+        if !header.is_epoch_boundary(epoch_length) {
             return Err(format!(
-                "header {} is not an epoch boundary (EPOCH_LENGTH={EPOCH_LENGTH}); \
+                "header {} is not an epoch boundary (epochs of {epoch_length} blocks); \
                  the browser does not follow the headers in between",
                 header.index
             ));
         }
-        if header.epoch != header.index / EPOCH_LENGTH {
+        if header.epoch != header.index / epoch_length {
             return Err(format!(
                 "header {} claims epoch {} but its index puts it in epoch {}",
                 header.index,
                 header.epoch,
-                header.index / EPOCH_LENGTH
+                header.index / epoch_length
             ));
         }
         if let Some(last) = self.headers.last() {
@@ -212,12 +243,6 @@ impl HeaderStore {
             ));
         };
         Evidence::new().with(source.finality_of(header))
-    }
-}
-
-impl Default for HeaderStore {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -336,14 +361,16 @@ pub struct PinnedCheckpoint {
 ///
 /// # Errors
 ///
-/// Returns an error string when fewer than `min_quorum` responses exist, when
-/// RPC nodes fail to reach quorum agreement, or when the quorum winner disagrees
+/// Returns an error string when `chain_id` is not a known network, when fewer
+/// than `min_quorum` responses exist, when RPC nodes fail to reach quorum agreement, or when the quorum winner disagrees
 /// with `pinned_checkpoint`.
 pub fn select_quorum_header(
+    chain_id: u64,
     responses: &[TrackedHeader],
     min_quorum: usize,
     pinned_checkpoint: Option<&PinnedCheckpoint>,
 ) -> Result<TrackedHeader, String> {
+    let epoch_length = known_epoch_length(chain_id)?;
     if min_quorum == 0 {
         return Err("min_quorum must be at least 1".to_string());
     }
@@ -376,8 +403,8 @@ pub fn select_quorum_header(
             *n >= min_quorum
                 && !hdr.state_root.trim().is_empty()
                 && !hdr.hash.trim().is_empty()
-                && hdr.is_epoch_boundary()
-                && hdr.epoch == hdr.index / EPOCH_LENGTH
+                && hdr.is_epoch_boundary(epoch_length)
+                && hdr.epoch == hdr.index / epoch_length
         })
         .collect();
     let top_votes = qualified.iter().map(|(n, _)| *n).max().ok_or_else(|| {
@@ -421,6 +448,10 @@ pub fn select_quorum_header(
 mod tests {
     use super::*;
 
+    const MAINNET: u64 = 45260;
+    const TESTNET: u64 = 45261;
+    const DEVNET: u64 = 45262;
+
     struct HonestChain;
     impl FinalitySource for HonestChain {
         fn finality_of(&self, header: &TrackedHeader) -> Claim {
@@ -439,15 +470,53 @@ mod tests {
     fn header(index: u64) -> TrackedHeader {
         TrackedHeader {
             index,
-            epoch: index / EPOCH_LENGTH,
+            epoch: index / 10,
             state_root: format!("root{index}"),
             hash: format!("hash{index}"),
         }
     }
 
     #[test]
+    fn each_network_is_followed_with_its_own_epoch_length() {
+        for (chain_id, epoch_length) in [(MAINNET, 100), (TESTNET, 50), (DEVNET, 10)] {
+            let boundary = TrackedHeader {
+                epoch: 3,
+                ..header(3 * epoch_length)
+            };
+            let mut store = HeaderStore::new(chain_id).unwrap();
+            store.accept(boundary.clone()).unwrap();
+            let picked =
+                select_quorum_header(chain_id, &[boundary.clone(), boundary.clone()], 2, None);
+            assert_eq!(picked, Ok(boundary));
+
+            // Counted with another network's length, the same height is
+            // inside an epoch or in another one.
+            let between = TrackedHeader {
+                epoch: 3,
+                ..header(3 * epoch_length + 5)
+            };
+            assert!(store.accept(between.clone()).is_err());
+            assert!(select_quorum_header(chain_id, &[between.clone(), between], 2, None).is_err());
+            let miscounted = TrackedHeader {
+                epoch: 5,
+                ..header(4 * epoch_length)
+            };
+            assert!(store.accept(miscounted.clone()).is_err());
+            assert!(
+                select_quorum_header(chain_id, &[miscounted.clone(), miscounted], 2, None).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_network_is_refused_not_guessed() {
+        assert!(HeaderStore::new(1).is_err());
+        assert!(select_quorum_header(1, &[header(10), header(10)], 2, None).is_err());
+    }
+
+    #[test]
     fn a_wrong_epoch_or_a_changed_state_root_is_refused() {
-        let mut store = HeaderStore::new();
+        let mut store = HeaderStore::new(DEVNET).unwrap();
         assert!(store.accept(header(10)).is_ok());
         let mut forked = header(10);
         forked.state_root = "other".to_string();
@@ -459,7 +528,7 @@ mod tests {
 
     #[test]
     fn only_epoch_boundaries_are_accepted() {
-        let mut store = HeaderStore::new();
+        let mut store = HeaderStore::new(DEVNET).unwrap();
         assert!(store.accept(header(10)).is_ok());
         let err = store.accept(header(13)).unwrap_err();
         assert!(err.contains("is not an epoch boundary"), "{err}");
@@ -467,7 +536,7 @@ mod tests {
 
     #[test]
     fn a_second_hash_at_one_index_is_a_fork_not_an_update() {
-        let mut store = HeaderStore::new();
+        let mut store = HeaderStore::new(DEVNET).unwrap();
         store.accept(header(10)).unwrap();
         let mut twin = header(10);
         twin.hash = String::from("different");
@@ -477,7 +546,7 @@ mod tests {
 
     #[test]
     fn a_header_with_an_empty_hash_or_state_root_is_refused() {
-        let mut store = HeaderStore::new();
+        let mut store = HeaderStore::new(DEVNET).unwrap();
         let mut no_hash = header(10);
         no_hash.hash.clear();
         assert!(store.accept(no_hash).is_err());
@@ -489,14 +558,14 @@ mod tests {
 
     #[test]
     fn the_chain_does_not_go_backwards() {
-        let mut store = HeaderStore::new();
+        let mut store = HeaderStore::new(DEVNET).unwrap();
         store.accept(header(20)).unwrap();
         assert!(store.accept(header(10)).is_err());
     }
 
     #[test]
     fn capacity_drops_the_oldest_not_the_newest() {
-        let mut store = HeaderStore::with_capacity(2);
+        let mut store = HeaderStore::with_capacity(DEVNET, 2).unwrap();
         store.accept(header(10)).unwrap();
         store.accept(header(20)).unwrap();
         store.accept(header(30)).unwrap();
@@ -508,14 +577,14 @@ mod tests {
 
     #[test]
     fn an_unknown_state_root_is_refused_not_assumed() {
-        let store = HeaderStore::new();
+        let store = HeaderStore::new(DEVNET).unwrap();
         let e = store.strength_of(&HonestChain, "root10");
         assert_eq!(e.weakest(), Strength::Refused);
     }
 
     #[test]
     fn a_known_root_is_only_as_strong_as_the_finality_source() {
-        let mut store = HeaderStore::new();
+        let mut store = HeaderStore::new(DEVNET).unwrap();
         store.accept(header(10)).unwrap();
         let e = store.strength_of(&HonestChain, "root10");
         assert_eq!(e.weakest(), Strength::RpcClaimOnly);
@@ -606,6 +675,7 @@ mod tests {
             state_root: "root20".to_string(),
         };
         let picked = select_quorum_header(
+            DEVNET,
             &[honest_a.clone(), lying_c.clone(), honest_b],
             2,
             Some(&pin),
@@ -623,14 +693,16 @@ mod tests {
                 hash: "third_hash".to_string(),
             },
         ];
-        assert!(select_quorum_header(&split, 2, Some(&pin)).is_err());
+        assert!(select_quorum_header(DEVNET, &split, 2, Some(&pin)).is_err());
 
         let bad_pin = PinnedCheckpoint {
             index: 20,
             hash: "pinned_different_hash".to_string(),
             state_root: "root20".to_string(),
         };
-        assert!(select_quorum_header(&[honest_a.clone(), honest_a], 2, Some(&bad_pin)).is_err());
+        assert!(
+            select_quorum_header(DEVNET, &[honest_a.clone(), honest_a], 2, Some(&bad_pin)).is_err()
+        );
 
         // Split-brain tie (2 honest vs 2 Sybil at min_quorum = 2) and empty/zero roots must be refused.
         let fork_a = header(30);
@@ -641,11 +713,16 @@ mod tests {
             hash: "sybil_hash".to_string(),
         };
         assert!(
-            select_quorum_header(&[fork_a.clone(), fork_a, fork_b.clone(), fork_b], 2, None)
-                .is_err(),
+            select_quorum_header(
+                DEVNET,
+                &[fork_a.clone(), fork_a, fork_b.clone(), fork_b],
+                2,
+                None
+            )
+            .is_err(),
             "2-vs-2 split-brain quorum tie must be refused"
         );
-        let mut store = HeaderStore::new();
+        let mut store = HeaderStore::new(DEVNET).unwrap();
         assert!(
             store
                 .accept(TrackedHeader {
@@ -692,7 +769,7 @@ mod tests {
             }
         }
 
-        let mut store = HeaderStore::new();
+        let mut store = HeaderStore::new(DEVNET).unwrap();
         let mut blank_root = header(10);
         blank_root.state_root = "   ".to_string();
         assert!(store.accept(blank_root).is_err());

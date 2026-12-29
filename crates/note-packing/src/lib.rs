@@ -4,8 +4,8 @@
 //! hashes. Something has to say how one becomes the other, and until this
 //! crate existed three places said it independently:
 //!
-//! - `budzero/bud-state/src/note.rs`, where the zkVM state layer builds a
-//!   `PrivacyNote` out of the commitment and nullifier the VM computed,
+//! - the zkVM state layer, which built a note out of the commitment and
+//!   nullifier the VM computed (removed since, nothing read it),
 //! - `wallet-core/src/privacy_crypto.rs`, where the wallet builds the same
 //!   two values before it signs a transfer,
 //! - `src/privacy/note_registry.rs`, which stores neither field elements nor
@@ -24,7 +24,7 @@
 //! A round-trip test does not catch it either. Each copy round-trips
 //! perfectly; that is exactly the property a copy preserves while drifting.
 //! Only a single definition removes the failure, so this crate is the
-//! definition and the other three call it.
+//! definition and the others call it.
 //!
 //! # The rule
 //!
@@ -56,7 +56,7 @@ pub use digest4::{CommitmentHash, Digest4, HashTaggedCommitment};
 pub type NoteHash = [u8; 32];
 
 /// Bytes a field element occupies. The rest of a [`NoteHash`] is zero.
-pub const FIELD_BYTES: usize = 8;
+const FIELD_BYTES: usize = 8;
 
 /// The Goldilocks prime, `2^64 - 2^32 + 1`.
 ///

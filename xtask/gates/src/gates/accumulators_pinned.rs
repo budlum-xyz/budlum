@@ -15,14 +15,14 @@ const ACCUMULATORS: &[(&str, &str, &str)] = &[
         "an event digest for events the program never emitted, which is the replay context storage challenges are bound by",
     ),
     (
-        "COL_MEM_INIT_ACC",
-        "the committed initial memory image",
-        "a starting memory image the host never provided",
+        "COL_INIT_ROOT_0",
+        "the chain over the committed initial image",
+        "a starting memory image or register file the host never provided",
     ),
     (
-        "COL_REG_INIT_ACC",
-        "the committed initial register file",
-        "a starting register file the host never provided",
+        "COL_HASH_ACC_BASE",
+        "the words a program absorbed into its wide hash",
+        "a note commitment or nullifier for words the program never hashed",
     ),
     (
         "COL_GAS_USED",
@@ -314,7 +314,7 @@ pub fn self_test() -> Result<String, String> {
     let dir = crate::gates::rust_literals::exclusive_scratch_dir("budlum-gates-acc")?;
     let _ = std::fs::create_dir_all(dir.join("budzero/bud-proof/src"));
 
-    let good = "pub const COL_EVENT_DIGEST_0: usize = 1;\npub const COL_MEM_INIT_ACC: usize = 2;\npub const COL_REG_INIT_ACC: usize = 3;\npub const COL_GAS_USED: usize = 4;\nlet cur_event_0: AB::Expr = cur[COL_EVENT_DIGEST_0].into();\nbuilder.when_transition().assert_eq(cur_event_0.clone(), nxt_event_0.clone() + log_rs1);\nbuilder.when_first_row().assert_zero(cur_event_0.clone() - zero.clone());\nlet mem_acc: AB::Expr = cur[COL_MEM_INIT_ACC].into();\nbuilder.when_transition().assert_eq(mem_acc.clone(), nxt_mem.clone());\nbuilder.when_first_row().assert_zero(mem_acc.clone() - zero.clone());\nlet reg_acc: AB::Expr = cur[COL_REG_INIT_ACC].into();\nbuilder.when_transition().assert_eq(reg_acc.clone(), nxt_reg.clone());\nbuilder.when_first_row().assert_zero(reg_acc.clone() - zero.clone());\nlet gas: AB::Expr = cur[COL_GAS_USED].into();\nbuilder.when_transition().assert_eq(gas.clone(), nxt_gas.clone() + cost);\nbuilder.when_first_row().assert_zero(gas.clone() - zero.clone());\n";
+    let good = "pub const COL_EVENT_DIGEST_0: usize = 1;\npub const COL_INIT_ROOT_0: usize = 2;\npub const COL_HASH_ACC_BASE: usize = 3;\npub const COL_GAS_USED: usize = 4;\nlet cur_event_0: AB::Expr = cur[COL_EVENT_DIGEST_0].into();\nbuilder.when_transition().assert_eq(cur_event_0.clone(), nxt_event_0.clone() + log_rs1);\nbuilder.when_first_row().assert_zero(cur_event_0.clone() - zero.clone());\nbuilder.when_transition().assert_zero(nxt[COL_INIT_ROOT_0 + j].into() - cur[COL_INIT_ROOT_0 + j].into());\nbuilder.when_first_row().assert_zero(cur[COL_INIT_ROOT_0 + j]);\nbuilder.when_transition().assert_zero(nxt[COL_HASH_ACC_BASE + k].into() - cur[COL_HASH_ACC_BASE + k].into());\nbuilder.when_first_row().assert_zero(cur[COL_HASH_ACC_BASE + k]);\nlet gas: AB::Expr = cur[COL_GAS_USED].into();\nbuilder.when_transition().assert_eq(gas.clone(), nxt_gas.clone() + cost);\nbuilder.when_first_row().assert_zero(gas.clone() - zero.clone());\n";
     std::fs::write(dir.join("budzero/bud-proof/src/plonky3_air.rs"), good)
         .map_err(|e| e.to_string())?;
     if run(&dir).is_err() {

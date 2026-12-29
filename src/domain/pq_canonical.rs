@@ -35,13 +35,13 @@ use crate::chain::state_recovery::stage::Stage;
 use crate::crypto::scheme::{SchemeFamily, SchemeId};
 
 /// LDF certificates the source keeps.
-pub const MAX_CERTIFICATE_ENTRIES: usize = 512;
+const MAX_CERTIFICATE_ENTRIES: usize = 512;
 
 /// Finality checkpoints the source keeps.
-pub const MAX_FINALITY_ENTRIES: usize = 1_024;
+const MAX_FINALITY_ENTRIES: usize = 1_024;
 
 /// The schemes behind every LDF seal: both lanes' hash signatures.
-pub const LDF_SCHEMES: [SchemeId; 2] = [SchemeId::BUDL2_L5, SchemeId::LMS_SHA256];
+pub const LDF_SCHEMES: [SchemeId; 2] = [SchemeId::BUDL2_L5_W8, SchemeId::LMS_SHA256_W8];
 
 /// Which kind of seal stands behind a stage commitment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -97,7 +97,7 @@ impl SealId {
     /// of the seal. A classical component may sit next to it (the BLS half of
     /// finality), never alone.
     #[must_use]
-    pub fn is_post_quantum(&self) -> bool {
+    pub(crate) fn is_post_quantum(&self) -> bool {
         self.schemes.iter().any(|code| {
             matches!(
                 SchemeId(*code).info().map(|info| info.family),

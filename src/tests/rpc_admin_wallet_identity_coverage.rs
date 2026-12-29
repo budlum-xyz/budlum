@@ -187,7 +187,9 @@ async fn operator_peer_ban_sentry_prune_snapshot_endpoints_enforce_boundaries() 
         .get_state_snapshot(Some(0))
         .await
         .expect("operator reads genesis state snapshot");
-    assert!(snap_ok.is_object());
+    assert_eq!(snap_ok["verified"], true, "its digest holds");
+    assert_eq!(snap_ok["height"], 0);
+    assert!(snap_ok["schema_version"].is_number(), "the whole state");
 
     let snap_pub_err = pub_server.get_state_snapshot(Some(0)).await.unwrap_err();
     assert_eq!(snap_pub_err.code(), -32004);
@@ -523,10 +525,11 @@ async fn settlement_app_binding_external_domain_and_ethereum_inspect_endpoints_r
         .expect("settlement hub domain info returns object");
     assert!(dom_ok.is_object());
 
-    let dom_missing = server.get_domain_info(u32::MAX - 1).await;
-    if let Ok(v) = dom_missing {
-        assert!(v.is_null() || v.is_object());
-    }
+    let dom_missing = server
+        .get_domain_info(u32::MAX - 1)
+        .await
+        .expect("an unregistered id is an answer");
+    assert_eq!(dom_missing["registered"], false);
 
     let sov_id: DomainId = 0;
     let sov_ok = server
@@ -557,7 +560,14 @@ async fn wallet_gateway_passport_market_hub_and_bundle_endpoints_cover_success_a
     // Fund a policy account so its signed bundle is admitted atomically.
     let mut acct = RootSecret::derive(&[0x39; 32], "")
         .expect("derive root secret")
-        .policy_account(0, 0, 0, crate::crypto::auth_policy::DeviceRow::TestFast, 0)
+        .policy_account(
+            0,
+            0,
+            0,
+            &[0; 32],
+            crate::crypto::auth_policy::DeviceRow::TestFast,
+            0,
+        )
         .expect("derive policy account");
     let sender_addr = Address::from(acct.address);
     let sender_hex = format!("0x{}", sender_addr.to_hex());
@@ -665,7 +675,7 @@ async fn wallet_gateway_passport_market_hub_and_bundle_endpoints_cover_success_a
             TEST_CHAIN_ID,
             TransactionType::Transfer,
         );
-        tx.sign_v9(&mut acct.signer, leaf, &[0x11; 32])
+        tx.sign_v10(&mut acct.signer, leaf, tx.nonce == 0, &[0x11; 32])
             .expect("sign bundle member");
         tx
     };
@@ -717,6 +727,13 @@ async fn wallet_gateway_passport_market_hub_and_bundle_endpoints_cover_success_a
         .await
         .expect("hub register template builds");
     assert!(hub_ok["tx_template"].is_object());
+    // The template must be one the executor can admit: the registration
+    // fee rides in the header amount, and the answer names the app.
+    assert_eq!(
+        hub_ok["tx_template"]["amount"].as_u64(),
+        Some(crate::app_registry::REGISTRATION_FEE)
+    );
+    assert_eq!(hub_ok["name"].as_str(), Some("Studio Directory"));
 
     let hub_bad = module
         .call::<_, Value>(
@@ -751,8 +768,7 @@ async fn identity_fault_slashing_and_chain_query_endpoints_refuse_malformed_requ
         document_digest: [0x33; 32],
         epoch: 0,
         entries: Vec::new(),
-        subject_public_key: Vec::new(),
-        signature: Vec::new(),
+        said: None,
     };
     let pres_err = server
         .identity_verify_presentation(receipt, "bad-requester-hex".to_string(), "0x00".to_string())
@@ -825,6 +841,17 @@ async fn identity_fault_slashing_and_chain_query_endpoints_refuse_malformed_requ
         .await
         .unwrap_err();
     assert!(is_invalid_params(&val_err), "{val_err}");
+
+    let work_err = module
+        .call::<_, Value>("bud_workMemberProfile", ["not-an-address"])
+        .await
+        .unwrap_err();
+    assert!(is_invalid_params(&work_err), "{work_err}");
+    let stranger = module
+        .call::<_, Value>("bud_workMemberProfile", ["11".repeat(32)])
+        .await
+        .unwrap();
+    assert_eq!(stranger["found"], false);
 
     let precheck_err = module
         .call::<_, Value>("bud_txPrecheck", ["not-a-transaction"])

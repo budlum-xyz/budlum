@@ -10,7 +10,7 @@
 //! takes the [`FrameFacts`] this file produces; rules 6, 7, 8 and 10 need the
 //! transactions and the header and live with the block.
 //!
-//! WIRING: [`tick_pi`], [`merge_pi`] and [`fold_shape`] are the public
+//! WIRING: [`tick_pi`], [`merge_pi`] and `fold_shape` are the public
 //! inputs of the `AggTick` and `AggMerge` programs; the STARK backend of
 //! Phases 2 and 3 calls them and chooses its verifying key by
 //! [`AggProgram`]. [`Segment`] and [`FrameFacts`] reach the node through the
@@ -27,7 +27,7 @@ use super::hash::{
 use super::merkle::claims_root;
 use super::params::AggParams;
 use crate::core::address::Address;
-use crate::crypto::scheme::{SchemeId, SchemeStatusRegistry};
+use crate::crypto::scheme::SchemeStatusRegistry;
 use crate::domain::types::{DomainId, Hash32};
 
 /// Shape op: push the public input of the next segment (a tick proof).
@@ -167,7 +167,7 @@ pub fn merge_pi(left: &Hash32, right: &Hash32) -> Hash32 {
 
 /// `attestations_hash = H("BDLM_AGG_SEGMENT_AUTH_V1" || count_be || (pk_i || sig_i)*)`.
 #[must_use]
-pub fn attestations_hash(segments: &[Segment]) -> Hash32 {
+fn attestations_hash(segments: &[Segment]) -> Hash32 {
     attestations_digest(segments.iter().map(|seg| {
         (
             seg.attestation.public_key.as_slice(),
@@ -196,7 +196,7 @@ pub fn verify_segment_attestations(
     domain: DomainId,
     segments: &[Segment],
 ) -> Result<(), AggError> {
-    let lms_verifies = registry.scheme_verifies(SchemeId::LMS_SHA256);
+    let lms_verifies = registry.scheme_verifies(agg_key::AGGREGATOR_SCHEME);
     for (at, segment) in segments.iter().enumerate() {
         if !lms_verifies
             || agg_key::aggregator_address(&segment.attestation.public_key)
@@ -225,7 +225,7 @@ pub fn verify_segment_attestations(
 ///
 /// [`FrameError::BadShape`] when the shape is not exactly one merge tree that
 /// uses every segment once, in order.
-pub fn fold_shape(
+pub(crate) fn fold_shape(
     domain: DomainId,
     segments: &[Segment],
     shape: &[u8],

@@ -2,8 +2,10 @@
 //! batches.
 //!
 //! A validator's duty transactions, the batch of `CustodyAck`,
-//! `CustodyAckBatch`, `CustodyProofBatch` and the presence aggregate, are
-//! free, are limited to one batch per validator per window, and may fill at
+//! `CustodyAckBatch`, `CustodyAckEpoch`, `CustodyProofBatch`,
+//! `CustodyAnswers`, `ReclaimHolder` and the presence aggregate, are
+//! free, are limited to one batch per Mobile validator and four per Full one
+//! in a window, and may fill at
 //! most 20 percent of a block's bytes (TESTNET-DEFAULT).
 //! The lane sits beside the envelope lanes of the pool.
 //!
@@ -44,8 +46,7 @@
 //! `mempool::pool::Mempool::admit_at` and `Mempool::get_sorted_transactions`,
 //! which are the production doors for every admitted transaction and for every
 //! block the producer builds. [`block_bytes`] is the measure both use, and it
-//! is the block validator's own: `serde_json` of the transaction plus the one
-//! byte that separates array entries in `validate_block_size`.
+//! is the block validator's own ([`Transaction::block_bytes`]).
 
 use crate::bud::tx::BudTx;
 use crate::core::transaction::{Transaction, TransactionType};
@@ -63,13 +64,28 @@ const DUTY_LANE_BLOCK_SHARE_PERCENT: usize = 20;
 /// what a block means.
 const MOBILE_DUTY_WINDOW_MS: u64 = 10 * 60 * 1000;
 
+/// Batches a Full validator may have pending in one window: it holds shares
+/// of every segment, so its open audits do not fit one transaction. The
+/// block share bounds what all of them take.
+pub const FULL_BATCHES_PER_WINDOW: usize = 4;
+
+/// Duty batches one signer may have pending in one window.
+#[must_use]
+pub const fn batches_per_window(full: bool) -> usize {
+    if full {
+        FULL_BATCHES_PER_WINDOW
+    } else {
+        1
+    }
+}
+
 /// Why the lane refused a batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DutyRefusal {
-    /// The validator already holds a batch for this window.
+    /// The validator already holds its batches for this window: one for a
+    /// Mobile validator, [`FULL_BATCHES_PER_WINDOW`] for a Full one.
     ///
-    /// A replacement of the pending batch reuses its nonce and is admitted;
-    /// a second batch does not.
+    /// A replacement of a pending batch reuses its nonce and is admitted.
     SecondBatchInWindow {
         /// The window the batch was offered for.
         window: u64,
@@ -144,7 +160,8 @@ pub fn window_at(now_ms: u128) -> u64 {
 /// validator's duty batch.
 ///
 /// The batch carries the items that have a transaction envelope: a custody
-/// acknowledgement, a batch of them and a custody proof batch. Anything else,
+/// acknowledgement, a batch of them, a custody proof batch, a vote on a
+/// re-encoding and what a board member publishes and signs. Anything else,
 /// including the legacy `Storage` transaction and every envelope that is not a
 /// `BudTx`, is an ordinary transaction and pays the fee floor.
 #[must_use]
@@ -154,7 +171,16 @@ pub fn is_duty(tx: &Transaction) -> bool {
     };
     matches!(
         payload.as_ref(),
-        BudTx::CustodyAck { .. } | BudTx::CustodyAckBatch { .. } | BudTx::CustodyProofBatch { .. }
+        BudTx::CustodyAck { .. }
+            | BudTx::CustodyAckBatch { .. }
+            | BudTx::CustodyProofBatch { .. }
+            | BudTx::CustodyAckEpoch { .. }
+            | BudTx::CustodyAnswers { .. }
+            | BudTx::ReclaimHolder { .. }
+            | BudTx::VoteReencode { .. }
+            | BudTx::RegisterBoardKey { .. }
+            | BudTx::RegisterTicketKeys { .. }
+            | BudTx::AnswerTickets { .. }
     )
 }
 
@@ -163,14 +189,15 @@ pub fn is_duty(tx: &Transaction) -> bool {
 ///
 /// `validate_block_size` serializes the block with `serde_json` and refuses it
 /// past `consensus::MAX_BLOCK_SIZE`, and the producer charges each transaction
-/// the length of its own `serde_json` encoding plus the one byte that
-/// separates array entries. Measuring the duty share any other way would
+/// [`Transaction::block_bytes`]: its `serde_json` encoding plus the one byte
+/// that separates array entries, or the binary length of its body and witness
+/// when the witness carries custody proofs. Measuring the duty share any other way would
 /// enforce a fraction of a quantity the block validator does not look at. A
 /// transaction that cannot be serialized can never enter a valid block, so it
 /// counts as infinitely large here, exactly as the producer treats it.
 #[must_use]
 pub fn block_bytes(tx: &Transaction) -> usize {
-    serde_json::to_vec(tx).map_or(usize::MAX, |bytes| bytes.len().saturating_add(1))
+    tx.block_bytes()
 }
 
 #[cfg(test)]

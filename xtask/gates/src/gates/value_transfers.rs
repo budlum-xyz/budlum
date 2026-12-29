@@ -4,7 +4,7 @@
 //!
 //! # The failure this closes
 //!
-//! `validate_transaction_with_context` required exactly one thing of a fee:
+//! `validate_transaction_behind` required exactly one thing of a fee:
 //! `if tx.fee < self.base_fee { reject }`. `tx.amount` appeared twice in that
 //! function, in the overflow guard and in the balance check, and nowhere in
 //! pricing. Someone moving one base unit and someone moving a quadrillion
@@ -63,6 +63,7 @@ fn strip_comments(text: &str) -> String {
 /// Brace-matched body of the item whose header is `pub fn NAME\s*\(`.
 fn body_of<'a>(src: &'a str, name: &str) -> Option<&'a str> {
     body_of_with_header(src, &format!("pub fn {name}"))
+        .or_else(|| body_of_with_header(src, &format!("pub(crate) fn {name}")))
 }
 
 /// Brace-matched body of the item whose header is `fn NAME\s*\(` (no `pub`).
@@ -276,10 +277,17 @@ fn check_fee_shape(params_code: &str, problems: &mut Vec<String>, checked: &mut 
 fn check_validation_path(account_code: &str, problems: &mut Vec<String>, checked: &mut usize) {
     // The validation path must actually apply it.
     *checked += 1;
-    if let Some(body) = body_of(account_code, "validate_transaction_with_context") {
-        if !body.contains("required_transfer_fee") {
+    if let Some(body) = body_of_plain(account_code, "validate_transaction_behind") {
+        // Directly, or through `required_fee`, the one function that prices
+        // every type (and that `bud_estimateGas` answers with), as long as
+        // that function itself applies the rate.
+        let direct = body.contains("required_transfer_fee");
+        let delegated = body.contains("self.required_fee(")
+            && body_of(account_code, "required_fee")
+                .is_some_and(|f| f.contains("required_transfer_fee"));
+        if !direct && !delegated {
             problems.push(String::from(
-                "`validate_transaction_with_context` does not call \
+                "`validate_transaction_behind` does not call \
                  `required_transfer_fee`. The rate exists and nothing enforces it, \
                  which reads as a working proportional fee to anyone grepping for \
                  one.",
@@ -287,7 +295,7 @@ fn check_validation_path(account_code: &str, problems: &mut Vec<String>, checked
         }
     } else {
         problems.push(String::from(
-            "cannot find `validate_transaction_with_context`. If it was renamed, \
+            "cannot find `validate_transaction_behind`. If it was renamed, \
              update this gate in the same commit so the fee check stays watched.",
         ));
     }
@@ -487,11 +495,7 @@ fn check_fixture(mode: &str, expect_ok: bool, label: &str) -> Result<(), String>
     )
     .map_err(|e| e.to_string())?;
 
-    let apply_line = if mode == "unapplied" {
-        "self.base_fee"
-    } else {
-        "self.registry.params().required_transfer_fee(tx.amount, self.base_fee)"
-    };
+    let (apply_line, pricer) = validation_fixture(mode);
     let arms: Vec<&str> = if mode == "half_governed" {
         vec!["\"transfer_fee_ppm\"", "\"swap_fee_ppm\""]
     } else {
@@ -509,7 +513,8 @@ fn check_fixture(mode: &str, expect_ok: bool, label: &str) -> Result<(), String>
         dir.join("src/core/account.rs"),
         format!(
             "impl AccountState {{\n\
-             \x20   pub fn validate_transaction_with_context(&self) -> Result<(), String> {{\n\
+             {pricer}\
+             \x20   pub(crate) fn validate_transaction_behind(&self) -> Result<(), String> {{\n\
              \x20       let required = {apply_line};\n\
              \x20       Ok(())\n\
              \x20   }}\n\
@@ -545,6 +550,30 @@ fn check_fixture(mode: &str, expect_ok: bool, label: &str) -> Result<(), String>
             Ok(_) => Err(format!("{label}: gate passed when it must fail")),
         }
     }
+}
+
+/// The fixture's fee line in `validate_transaction_behind`, and the
+/// shared `required_fee` pricer it may call through.
+fn validation_fixture(mode: &str) -> (&'static str, &'static str) {
+    let apply_line = match mode {
+        "unapplied" => "self.base_fee",
+        "delegated" | "delegated_unapplied" => "self.required_fee(tx)",
+        _ => "self.registry.params().required_transfer_fee(tx.amount, self.base_fee)",
+    };
+    let pricer = match mode {
+        "delegated" => {
+            "    pub fn required_fee(&self, tx: &Transaction) -> u64 {\n\
+             \x20       self.registry.params().required_transfer_fee(tx.amount, self.base_fee)\n\
+             \x20   }\n"
+        }
+        "delegated_unapplied" => {
+            "    pub fn required_fee(&self, tx: &Transaction) -> u64 {\n\
+             \x20       self.base_fee\n\
+             \x20   }\n"
+        }
+        _ => "",
+    };
+    (apply_line, pricer)
 }
 
 /// # Errors
@@ -601,7 +630,21 @@ pub fn self_test() -> Result<String, String> {
         "a rate whitelisted but never applied",
     )?;
 
-    Ok(String::from("value pricing gate self-test OK: 10 canaries"))
+    // 11. The rate applied through `required_fee`, the shared pricer.
+    check_fixture(
+        "delegated",
+        true,
+        "a rate applied through the shared pricer was rejected",
+    )?;
+
+    // 12. The shared pricer is called but no longer applies the rate.
+    check_fixture(
+        "delegated_unapplied",
+        false,
+        "a shared pricer that drops the rate",
+    )?;
+
+    Ok(String::from("value pricing gate self-test OK: 12 canaries"))
 }
 
 #[cfg(test)]

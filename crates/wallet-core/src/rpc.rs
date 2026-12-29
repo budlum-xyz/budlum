@@ -76,7 +76,7 @@ pub fn get_balance(address_hex: &str) -> String {
 }
 
 /// `bud_sendRawTransaction` of a signed transaction's JSON, such as the
-/// AuthPolicy V9 object returned by `transfer::signed_transfer_v9_json`.
+/// `TxV10` object returned by `transfer::signed_transfer_v10_json`.
 ///
 /// Re-serializes a validated single JSON object so malformed or injected input
 /// can never break out of the outer JSON-RPC `params` envelope.
@@ -123,18 +123,31 @@ pub fn bns_resolve_full(name: &str) -> Result<String, String> {
     ))
 }
 
-/// `bud_bnsGetProof` of a validated `<label>.bud` name.
+/// `bud_bnsGetProof` of a validated `<label>.bud` name at the checkpoint
+/// `height`, the one the host verified.
 ///
 /// # Errors
 ///
 /// Refuses malformed or non-`.bud` names before constructing the RPC body.
 /// exposed for: the wallet crate's SDK surface - browser and mobile hosts call these directly.
-pub fn bns_get_proof(name: &str) -> Result<String, String> {
+pub fn bns_get_proof(name: &str, height: u64) -> Result<String, String> {
     if !crate::bns::is_valid_bud_name(name) {
         return Err(format!("invalid .bud name '{name}'"));
     }
     let escaped = json_escape_str(name);
-    Ok(request("bud_bnsGetProof", &format!("[\"{escaped}\"]"), 1))
+    Ok(request(
+        "bud_bnsGetProof",
+        &format!("[\"{escaped}\",{height}]"),
+        1,
+    ))
+}
+
+/// `bud_getModuleProof` of the `.bud` registry at the newest certified
+/// checkpoint the node holds: where [`crate::follow::HeaderFollower`] starts.
+/// exposed for: the wallet crate's SDK surface - browser and mobile hosts call these directly.
+#[must_use]
+pub fn bns_module_proof() -> String {
+    request("bud_getModuleProof", "[\"bns_v1\"]", 1)
 }
 
 /// `bud_bnsReverseResolve` of a hex address.
@@ -245,7 +258,9 @@ fn parse_rpc_result(answer: &str) -> Result<serde_json::Value, String> {
 /// # Errors
 ///
 /// The answer carries an `error`, is malformed JSON, or carries no scalar string/number `result`.
-/// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
+///
+/// Convenience: library - a wallet app reads the transaction hash of
+/// `bud_sendRawTransaction` with it.
 pub fn string_result(answer: &str) -> Result<String, String> {
     match parse_rpc_result(answer)? {
         serde_json::Value::String(s) => Ok(s),
@@ -261,7 +276,9 @@ pub fn string_result(answer: &str) -> Result<String, String> {
 /// # Errors
 ///
 /// As [`string_result`], or a result that is not a non-negative integer.
-/// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
+///
+/// Convenience: the web page reads it through the export of the same name in
+/// `crates/wallet-core/src/lib.rs`.
 pub fn quantity_result(answer: &str) -> Result<u64, String> {
     match parse_rpc_result(answer)? {
         serde_json::Value::Number(n) => n
@@ -398,8 +415,11 @@ mod tests {
         );
         assert!(bns_resolve("pay.ayaz.bud").is_ok());
         assert!(bns_resolve("ab.bud").is_err());
-        assert!(bns_get_proof("ayaz.bud").is_ok());
-        assert!(bns_get_proof("pay.ayaz.bud").is_err());
+        assert!(bns_get_proof("ayaz.bud", 20)
+            .unwrap()
+            .contains("[\"ayaz.bud\",20]"));
+        assert!(bns_get_proof("pay.ayaz.bud", 20).is_err());
+        assert!(bns_module_proof().contains("[\"bns_v1\"]"));
 
         let addr_ans = format!(
             "{{\"jsonrpc\":\"2.0\",\"result\":\"0x{}\",\"id\":1}}",

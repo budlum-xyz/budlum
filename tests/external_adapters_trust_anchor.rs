@@ -146,6 +146,8 @@ fn all_eight_external_adapters_enforce_fail_closed_pinned_trust_anchor() {
         key_block_seqno: 1,
         utime_since: 100,
         utime_until: 200,
+        workchain_id: 0,
+        account_prefix: 0,
         validators: vec![TonValidator {
             ed25519_pubkey: [10u8; 32],
             weight: 100,

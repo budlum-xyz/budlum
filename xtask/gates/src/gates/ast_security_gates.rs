@@ -9,7 +9,7 @@
 //! and nested blocks are distinguished as AST nodes.
 //!
 //! Guards:
-//!   1. zero-address: inside `validate_transaction_with_context`, success in the zero-address
+//!   1. zero-address: inside `validate_transaction_behind`, success in the zero-address
 //!      branch (`Ok(())` / `return Ok(())`) must be DIRECTLY inside the `if tx.verify()`
 //!      block (not in a closure, nested fn item, nested if, match
 //!      arm or loop), and the path after the verify block must be fail-closed
@@ -247,7 +247,7 @@ impl<'ast> Visit<'ast> for ZeroBlockCheck {
     }
 }
 
-/// Anchors on the `validate_transaction_with_context` function; finds the zero-address
+/// Anchors on the `validate_transaction_behind` function; finds the zero-address
 /// branch and verifies it with `ZeroBlockCheck`.
 #[derive(Default)]
 struct ZeroAddressFinder {
@@ -257,7 +257,7 @@ struct ZeroAddressFinder {
 
 impl<'ast> Visit<'ast> for ZeroAddressFinder {
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        if node.sig.ident == "validate_transaction_with_context" {
+        if node.sig.ident == "validate_transaction_behind" {
             let prev = self.in_validate;
             self.in_validate = true;
             visit::visit_item_fn(self, node);
@@ -266,7 +266,7 @@ impl<'ast> Visit<'ast> for ZeroAddressFinder {
     }
 
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        if node.sig.ident == "validate_transaction_with_context" {
+        if node.sig.ident == "validate_transaction_behind" {
             let prev = self.in_validate;
             self.in_validate = true;
             visit::visit_impl_item_fn(self, node);
@@ -559,13 +559,13 @@ fn judge_file(src: &str, checks: Checks) -> Vec<String> {
             Some(check) => {
                 if !check.guarded_success || check.after_verify_has_success {
                     problems.push(String::from(
-                        "AST: no real guarded success in the zero-address branch of validate_transaction_with_context: Ok(()) must be directly inside the tx.verify() block (not in a closure, nested fn, nested if, match arm or loop) and the path after verify must be fail-closed (return Err / Err). The CWE-306 guard could not be verified.",
+                        "AST: no real guarded success in the zero-address branch of validate_transaction_behind: Ok(()) must be directly inside the tx.verify() block (not in a closure, nested fn, nested if, match arm or loop) and the path after verify must be fail-closed (return Err / Err). The CWE-306 guard could not be verified.",
                     ));
                 }
             }
             None => {
                 problems.push(String::from(
-                    "AST: no Address::zero branch found in validate_transaction_with_context; the CWE-306 guard is missing.",
+                    "AST: no Address::zero branch found in validate_transaction_behind; the CWE-306 guard is missing.",
                 ));
             }
         }
@@ -660,7 +660,7 @@ pub fn run(root: &Path) -> Result<String, String> {
 // Self-test canaries: each is a source tree the gate must refuse or accept.
 // Keeping them as consts keeps self_test short.
 const GOOD_TREE: &str = r#"
-fn validate_transaction_with_context(&self, tx: &Transaction) -> Result<(), String> {
+fn validate_transaction_behind(&self, tx: &Transaction) -> Result<(), String> {
     if tx.from == Address::zero() {
         if tx.verify() {
             return Ok(());
@@ -694,10 +694,10 @@ fn execute_proposal(&mut self, proposal: &Proposal) {
     }
 }
 "#;
-const ZA_BAD: &str = "\nfn validate_transaction_with_context(&self, tx: &Transaction) -> Result<(), String> {\n    if tx.from == Address::zero() {\n        return Ok(());\n    }\n    Ok(())\n}\n";
-const ZA_NESTED_ITEM: &str = "\nfn validate_transaction_with_context(&self, tx: &Transaction) -> Result<(), String> {\n    if tx.from == Address::zero() {\n        if tx.verify() {\n            fn decoy() -> Result<(), String> { Ok(()) }\n        }\n        return helper_accepting_zero_address(tx);\n    }\n    Ok(())\n}\n";
-const ZA_CLOSURE_DECOY: &str = "\nfn validate_transaction_with_context(&self, tx: &Transaction) -> Result<(), String> {\n    if tx.from == Address::zero() {\n        if tx.verify() {\n            let _d = || { return Ok(()); };\n        }\n        return Err(\"x\".into());\n    }\n    Ok(())\n}\n";
-const ZA_FAILED_VERIFY: &str = "\nfn validate_transaction_with_context(&self, tx: &Transaction) -> Result<(), String> {\n    if tx.from == Address::zero() {\n        if !tx.verify() {\n            return Ok(());\n        }\n        return Err(\"x\".into());\n    }\n    Ok(())\n}\n";
+const ZA_BAD: &str = "\nfn validate_transaction_behind(&self, tx: &Transaction) -> Result<(), String> {\n    if tx.from == Address::zero() {\n        return Ok(());\n    }\n    Ok(())\n}\n";
+const ZA_NESTED_ITEM: &str = "\nfn validate_transaction_behind(&self, tx: &Transaction) -> Result<(), String> {\n    if tx.from == Address::zero() {\n        if tx.verify() {\n            fn decoy() -> Result<(), String> { Ok(()) }\n        }\n        return helper_accepting_zero_address(tx);\n    }\n    Ok(())\n}\n";
+const ZA_CLOSURE_DECOY: &str = "\nfn validate_transaction_behind(&self, tx: &Transaction) -> Result<(), String> {\n    if tx.from == Address::zero() {\n        if tx.verify() {\n            let _d = || { return Ok(()); };\n        }\n        return Err(\"x\".into());\n    }\n    Ok(())\n}\n";
+const ZA_FAILED_VERIFY: &str = "\nfn validate_transaction_behind(&self, tx: &Transaction) -> Result<(), String> {\n    if tx.from == Address::zero() {\n        if !tx.verify() {\n            return Ok(());\n        }\n        return Err(\"x\".into());\n    }\n    Ok(())\n}\n";
 const TEE_TRAIT: &str = r"
 pub trait TeeQuoter {
     fn quote(&self, report_data: [u8; 32]) -> Vec<u8>;

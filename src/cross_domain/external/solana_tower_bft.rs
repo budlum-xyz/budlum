@@ -10,7 +10,7 @@
 //! (lockout level) and `last_voted_slot`.
 //!
 //! This adapter certifies a **Tower-rooted bank**: the canonical `Bank`
-//! digest for `(epoch, slot, bank_hash)` signed by a strict stake supermajority.
+//! digest for `(epoch, slot, header_hash)` signed by a strict stake supermajority.
 //! Honest scope limits, stated plainly:
 //!
 //! 1. **Pinned epoch stake table**: a governance-pinned snapshot of the active
@@ -33,7 +33,9 @@
 //!    prover), never to silent acceptance of both.
 //! 4. **Self-derived bank header**: `header_hash` commits
 //!    `(network_id_hash, epoch, slot, parent_slot, bank_hash, parent_bank_hash,
-//!    tx_root)`; the verifier re-derives it and refuses on any mismatch. Slots
+//!    tx_root)`; the verifier re-derives it and refuses on any mismatch. The
+//!    votes sign this hash, so the transaction root and the parent are the
+//!    validators' word and not the submitter's. Slots
 //!    must fall inside the pinned epoch `[first_slot, last_slot]` and
 //!    `parent_slot < slot`.
 //! 5. **Hybrid post-quantum non-downgrade**: every validator with a registered
@@ -190,16 +192,16 @@ fn vote_sign_bytes(
     network_id_hash: &Hash32,
     epoch: u64,
     slot: u64,
-    bank_hash: &Hash32,
+    header_hash: &Hash32,
     confirmation_count: u8,
     last_voted_slot: u64,
 ) -> Hash32 {
     crate::core::hash::hash_fields_bytes(&[
-        b"BDLM_SOL_VOTE_V1",
+        b"BDLM_SOL_VOTE_V2",
         network_id_hash,
         &epoch.to_le_bytes(),
         &slot.to_le_bytes(),
-        bank_hash,
+        header_hash,
         &[confirmation_count],
         &last_voted_slot.to_le_bytes(),
     ])
@@ -272,11 +274,10 @@ fn min_signers_for_quorum<I: IntoIterator<Item = u64>>(weights: I, total_stake: 
     sorted.sort_unstable_by(|a, b| b.cmp(a));
     let mut acc = 0u128;
     let mut count = 0u64;
-    let two_thirds = total_stake.saturating_mul(2);
     for w in sorted {
         acc = acc.saturating_add(u128::from(w));
         count = count.saturating_add(1);
-        if acc.saturating_mul(3) > two_thirds {
+        if crate::consensus::quorum_math::has_strict_two_thirds(acc, total_stake) {
             return count;
         }
     }
@@ -540,7 +541,7 @@ impl SolanaTowerBftAdapter {
                 &net_hash,
                 bank.epoch,
                 bank.slot,
-                &bank.bank_hash,
+                &bank.header_hash,
                 vote.confirmation_count,
                 vote.last_voted_slot,
             );
@@ -721,7 +722,7 @@ impl ExternalFinalityAdapter for SolanaTowerBftAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
@@ -762,7 +763,7 @@ mod tests {
             &self,
             net_hash: &Hash32,
             slot: u64,
-            bank_hash: &Hash32,
+            header_hash: &Hash32,
             confirmation_count: u8,
             last_voted_slot: u64,
         ) -> TowerVoteCertificate {
@@ -770,7 +771,7 @@ mod tests {
                 net_hash,
                 EPOCH,
                 slot,
-                bank_hash,
+                header_hash,
                 confirmation_count,
                 last_voted_slot,
             );
@@ -833,7 +834,7 @@ mod tests {
 
         let votes: Vec<TowerVoteCertificate> = nodes[0..3]
             .iter()
-            .map(|n| n.sign_vote(&net_hash, SLOT, &bank.bank_hash, 32, SLOT - 32))
+            .map(|n| n.sign_vote(&net_hash, SLOT, &bank.header_hash, 32, SLOT - 32))
             .collect();
         let evidence = SolanaTowerEvidence { bank, votes };
         let payload = encode_sol_evidence(&evidence).unwrap();
@@ -860,7 +861,7 @@ mod tests {
         bundle.votes = vec![node.sign_vote(
             net_hash,
             bundle.bank.slot,
-            &bundle.bank.bank_hash,
+            &bundle.bank.header_hash,
             confirmation_count,
             last_voted_slot,
         )];
@@ -938,7 +939,7 @@ mod tests {
         let mut weak = bundle_a.clone();
         weak.votes = nodes[3..5]
             .iter()
-            .map(|n| n.sign_vote(&net_hash, SLOT, &weak.bank.bank_hash, 32, SLOT - 32))
+            .map(|n| n.sign_vote(&net_hash, SLOT, &weak.bank.header_hash, 32, SLOT - 32))
             .collect();
         let mut weak_ev = ev_a.clone();
         weak_ev.payload = encode_sol_evidence(&weak).unwrap();
@@ -953,7 +954,7 @@ mod tests {
         let mut aliased_pinned = pinned.clone();
         aliased_pinned.validators[1].ed25519_pubkey = aliased_pinned.validators[0].ed25519_pubkey;
         let single_vote =
-            nodes[0].sign_vote(&net_hash, SLOT, &bundle_a.bank.bank_hash, 32, SLOT - 32);
+            nodes[0].sign_vote(&net_hash, SLOT, &bundle_a.bank.header_hash, 32, SLOT - 32);
         let mut replayed_vote = single_vote.clone();
         replayed_vote.vote_account = aliased_pinned.validators[1].vote_account;
         let replay_bundle = SolanaTowerEvidence {
@@ -975,12 +976,12 @@ mod tests {
         // must fail, mark_faulted freezes, slash pays challenger.
         let prover = ev_a.submitter;
         let challenger = Address::from([0x94; 32]);
-        let mut bundle_b = bundle_a.clone();
+        let mut bundle_b = bundle_a;
         bundle_b.bank.bank_hash = [0x99; 32];
         bundle_b.bank.header_hash = bundle_b.bank.compute_hash(&net_hash);
         bundle_b.votes = nodes[0..3]
             .iter()
-            .map(|n| n.sign_vote(&net_hash, SLOT, &bundle_b.bank.bank_hash, 32, SLOT - 32))
+            .map(|n| n.sign_vote(&net_hash, SLOT, &bundle_b.bank.header_hash, 32, SLOT - 32))
             .collect();
         let mut ev_b = ev_a.clone();
         ev_b.declared_root = [0x99; 32];
@@ -1057,7 +1058,7 @@ mod tests {
     fn tower_lockout_ordering_and_epoch_schedule_fail_closed() {
         let (pinned, nodes, mut bundle, mut ev) = build_tower_fixture(false);
         let net_hash = compute_solana_network_id_hash(NETWORK, GENESIS_HASH);
-        let adapter = SolanaTowerBftAdapter::new(NETWORK, Some(pinned.clone()));
+        let adapter = SolanaTowerBftAdapter::new(NETWORK, Some(pinned));
         let policy = VerificationPolicy {
             min_depth: 1,
             require_declared_match: true,
@@ -1075,7 +1076,7 @@ mod tests {
         ));
         // Restore valid evidence.
         bundle.votes =
-            vec![nodes[0].sign_vote(&net_hash, SLOT, &bundle.bank.bank_hash, 32, SLOT - 32)];
+            vec![nodes[0].sign_vote(&net_hash, SLOT, &bundle.bank.header_hash, 32, SLOT - 32)];
         ev.payload = encode_sol_evidence(&bundle).unwrap();
 
         // 2. Voter claiming last_voted_slot >= header slot is refused.
@@ -1085,13 +1086,13 @@ mod tests {
             Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("last_voted_slot")
         ));
         bundle.votes =
-            vec![nodes[0].sign_vote(&net_hash, SLOT, &bundle.bank.bank_hash, 32, SLOT - 32)];
+            vec![nodes[0].sign_vote(&net_hash, SLOT, &bundle.bank.header_hash, 32, SLOT - 32)];
         ev.payload = encode_sol_evidence(&bundle).unwrap();
 
         // 3. Duplicate vote account in the bundle is refused.
         bundle.votes = vec![
-            nodes[0].sign_vote(&net_hash, SLOT, &bundle.bank.bank_hash, 32, SLOT - 32),
-            nodes[0].sign_vote(&net_hash, SLOT, &bundle.bank.bank_hash, 32, SLOT - 32),
+            nodes[0].sign_vote(&net_hash, SLOT, &bundle.bank.header_hash, 32, SLOT - 32),
+            nodes[0].sign_vote(&net_hash, SLOT, &bundle.bank.header_hash, 32, SLOT - 32),
         ];
         ev.payload = encode_sol_evidence(&bundle).unwrap();
         assert!(matches!(
@@ -1249,6 +1250,33 @@ mod tests {
         assert_eq!(status, FinalityStatus::Finalized);
     }
 
+    /// The votes answer for the whole header. A submitter that keeps the votes
+    /// and writes its own transaction root or parent proves nothing.
+    #[test]
+    fn honest_votes_do_not_carry_a_foreign_tx_root_or_parent() {
+        let (pinned, _, bundle, ev) = build_tower_fixture(false);
+        let net_hash = compute_solana_network_id_hash(NETWORK, GENESIS_HASH);
+        let adapter = SolanaTowerBftAdapter::new(NETWORK, Some(pinned));
+        let policy = VerificationPolicy::strict(SLOT);
+        assert!(adapter.verify(&ev, &policy).is_ok());
+        let edits: [fn(&mut SolBankHeader); 3] = [
+            |bank| bank.tx_root = [0xEE; 32],
+            |bank| bank.parent_bank_hash = [0xEE; 32],
+            |bank| bank.parent_slot -= 1,
+        ];
+        for edit in edits {
+            let mut forged = bundle.clone();
+            edit(&mut forged.bank);
+            forged.bank.header_hash = forged.bank.compute_hash(&net_hash);
+            let mut forged_ev = ev.clone();
+            forged_ev.payload = encode_sol_evidence(&forged).unwrap();
+            assert!(matches!(
+                adapter.verify(&forged_ev, &policy),
+                Err(AdapterError::Crypto { .. })
+            ));
+        }
+    }
+
     #[test]
     fn tower_rejects_zero_parent_bank_hash() {
         let (pinned, nodes, mut bundle, mut ev) = build_tower_fixture(false);
@@ -1257,7 +1285,7 @@ mod tests {
         bundle.bank.header_hash = bundle.bank.compute_hash(&net_hash);
         bundle.votes = nodes[0..3]
             .iter()
-            .map(|n| n.sign_vote(&net_hash, SLOT, &bundle.bank.bank_hash, 32, SLOT - 32))
+            .map(|n| n.sign_vote(&net_hash, SLOT, &bundle.bank.header_hash, 32, SLOT - 32))
             .collect();
         ev.payload = encode_sol_evidence(&bundle).expect("encode");
 
@@ -1287,7 +1315,7 @@ mod tests {
 
         let (pinned, nodes, ev_s_bundle, ev_s) = build_tower_fixture(false);
         let net_hash = compute_solana_network_id_hash(NETWORK, GENESIS_HASH);
-        let adapter = SolanaTowerBftAdapter::new(NETWORK, Some(pinned.clone()));
+        let adapter = SolanaTowerBftAdapter::new(NETWORK, Some(pinned));
         let policy = VerificationPolicy {
             min_depth: 1,
             require_declared_match: true,
@@ -1326,7 +1354,7 @@ mod tests {
                 bank.header_hash = bank.compute_hash(&net_hash);
                 let votes = nodes[0..3]
                     .iter()
-                    .map(|n| n.sign_vote(&net_hash, SLOT + 1, &bank.bank_hash, 32, SLOT - 31))
+                    .map(|n| n.sign_vote(&net_hash, SLOT + 1, &bank.header_hash, 32, SLOT - 31))
                     .collect();
                 let ev_bundle = SolanaTowerEvidence { bank, votes };
                 RawConsensusEvidence {
@@ -1386,5 +1414,25 @@ mod tests {
             adjudicate(&view_fork, &book_slot, ev_fork.submitter, &decided),
             Ruling::Refuted { .. }
         ));
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let (pinned, _, _, golden) = build_tower_fixture(false);
+        let policy = VerificationPolicy {
+            min_depth: 1,
+            require_declared_match: true,
+            max_age: 1_000,
+            now: SLOT,
+            require_slashable: false,
+        };
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::SolanaTowerBft {
+                network: golden.network.clone(),
+                pinned: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

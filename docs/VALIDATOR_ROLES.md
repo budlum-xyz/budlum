@@ -1,7 +1,7 @@
 # Validator roles: what a node signs up for
 
 A Budlum validator has one duty, a storage duty that comes with the Full
-class, and one optional role. The registry (`budzero/verifier-registry`)
+class, and one optional role. The registry (`src/registry/permissionless.rs`)
 models each bonded role as a separate `RoleId` with its own stake, so a node
 opts in per role and is slashed per role.
 

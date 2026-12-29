@@ -152,7 +152,7 @@ pub enum ContextKind {
 /// The result [`ValueId`] lives in [`InstrNode::result`], not here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Instruction {
-    // Sabitler
+    // Constants
     Const {
         ty: IrType,
         value: u64,

@@ -55,3 +55,15 @@ jobs:
           cargo run -q --release --manifest-path xtask/release/Cargo.toml -- \
             verify-release release/RELEASE_PUBKEY.hex \
             /tmp/release-assets/RELEASE.manifest /tmp/release-assets/RELEASE.manifest.sig
+          # A file beside the signed ones is not covered by the signature, and a
+          # reader of the release page cannot see the difference.
+          cd /tmp/release-assets
+          unsigned=0
+          for asset in *; do
+            case "$asset" in RELEASE.manifest | RELEASE.manifest.sig) continue ;; esac
+            if ! cut -c 67- RELEASE.manifest | grep -Fxq -- "$asset"; then
+              echo "::error::release asset $asset is not in the signed manifest"
+              unsigned=1
+            fi
+          done
+          exit "$unsigned"

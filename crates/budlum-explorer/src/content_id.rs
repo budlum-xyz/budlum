@@ -1,7 +1,7 @@
 //! B.U.D. content addressing, the browser side.
 //!
 //! The **same** definition as the public content id in `budlum-core`
-//! (`src/bud/content_id.rs`): the digest of a public object is the
+//! (`crates/bud-core/src/content_id.rs`): the digest of a public object is the
 //! plain SHA-256 of its bytes. The length travels next to the digest on the
 //! chain; the browser compares the digest, which already commits to the
 //! length.
@@ -73,19 +73,6 @@ impl std::fmt::Display for ContentId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", hex::encode(self.0))
     }
-}
-
-/// Identity comparison after an object's bytes have been fetched.
-///
-/// The comparison is not constant-time and does not need to be: both sides are
-/// public. Nothing here is secret, so there is nothing to leak.
-#[must_use]
-///
-/// Convenience: the one-line identity check for the fetch path that
-/// compares a reassembled object to its address; in-tree callers
-/// compare `ContentId`s directly today.
-pub fn bytes_match(expected: ContentId, bytes: &[u8]) -> bool {
-    ContentId::of(bytes) == expected
 }
 
 #[cfg(test)]

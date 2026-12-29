@@ -62,7 +62,7 @@ pub fn agg_tick_program_hash() -> Hash32 {
 
 /// Canonical `BudZKVM` program hash of `AggMerge` bound to [`agg_tick_program_hash`].
 #[must_use]
-pub fn agg_merge_program_hash() -> Hash32 {
+pub(crate) fn agg_merge_program_hash() -> Hash32 {
     *MERGE_PROGRAM_HASH.get_or_init(|| {
         let tick_hash = agg_tick_program_hash();
         match agg_merge(&tick_hash) {
@@ -75,7 +75,7 @@ pub fn agg_merge_program_hash() -> Hash32 {
 /// Returns whether `program_hash` belongs to the Phase 3 recursive allowlist
 /// `{agg_tick_program_hash(), agg_merge_program_hash()}`.
 #[must_use]
-pub fn is_allowed_agg_program(program_hash: &Hash32) -> bool {
+pub(crate) fn is_allowed_agg_program(program_hash: &Hash32) -> bool {
     *program_hash == agg_tick_program_hash() || *program_hash == agg_merge_program_hash()
 }
 
@@ -309,31 +309,14 @@ fn build_fold_statement(
     Ok((steps, pub_stmt))
 }
 
-impl AggBackend for StarkBackend {
-    fn prove_tick(&self, ctx: &TickCtx, items: &[PoolItem]) -> Result<ClaimFrame, AggError> {
-        if ctx.with_key(|key| key.address())? != ctx.aggregator {
-            return Err(AggError::InvalidSegmentAttestation(0));
-        }
-        let mut keyed = Vec::with_capacity(items.len());
-        for item in items {
-            if item.envelope.domain != ctx.domain {
-                return Err(AggError::WrongDomain);
-            }
-            if item.envelope.payload.is_empty() {
-                return Err(AggError::PayloadPruned);
-            }
-            let derived_claim = derive_claim(&self.registry, &item.envelope)?;
-            if derived_claim != item.claim {
-                return Err(AggError::ProofMismatch);
-            }
-            keyed.push((item.claim.digest(ctx.domain), item.claim.clone()));
-        }
-        keyed.sort_unstable_by_key(|(digest, _)| *digest);
-        let claims: Vec<Claim> = keyed.into_iter().map(|(_, claim)| claim).collect();
-        if claims.len() > self.limits.max_claims {
-            return Err(AggError::Frame(FrameError::TooManyClaims(claims.len())));
-        }
-
+impl StarkBackend {
+    /// Attest and fold `claims`, which are in digest order. Says nothing about
+    /// their truth: the caller has verified the object behind each.
+    pub(super) fn seal_tick(
+        &self,
+        ctx: &TickCtx,
+        claims: Vec<Claim>,
+    ) -> Result<ClaimFrame, AggError> {
         let provisional =
             ctx.with_key(|key| ClaimFrame::tick(ctx.domain, key, claims, Vec::new()))??;
         let (steps, pub_stmt) = build_fold_statement(
@@ -362,6 +345,35 @@ impl AggBackend for StarkBackend {
             claims: provisional.claims,
             proof: proof_bytes,
         })
+    }
+}
+
+impl AggBackend for StarkBackend {
+    fn prove_tick(&self, ctx: &TickCtx, items: &[PoolItem]) -> Result<ClaimFrame, AggError> {
+        if ctx.with_key(|key| key.address())? != ctx.aggregator {
+            return Err(AggError::InvalidSegmentAttestation(0));
+        }
+        let mut keyed = Vec::with_capacity(items.len());
+        for item in items {
+            if item.envelope.domain != ctx.domain {
+                return Err(AggError::WrongDomain);
+            }
+            if item.envelope.payload.is_empty() {
+                return Err(AggError::PayloadPruned);
+            }
+            let derived_claim = derive_claim(&self.registry, &item.envelope)?;
+            if derived_claim != item.claim {
+                return Err(AggError::ProofMismatch);
+            }
+            keyed.push((item.claim.digest(ctx.domain), item.claim.clone()));
+        }
+        keyed.sort_unstable_by_key(|(digest, _)| *digest);
+        let claims: Vec<Claim> = keyed.into_iter().map(|(_, claim)| claim).collect();
+        if claims.len() > self.limits.max_claims {
+            return Err(AggError::Frame(FrameError::TooManyClaims(claims.len())));
+        }
+
+        self.seal_tick(ctx, claims)
     }
 
     fn prove_merge(&self, left: &ClaimFrame, right: &ClaimFrame) -> Result<Vec<u8>, AggError> {

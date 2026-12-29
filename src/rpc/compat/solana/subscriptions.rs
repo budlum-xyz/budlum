@@ -68,7 +68,7 @@ impl SlotNotification {
 /// The bounded range to emit after one poll. A lagging viewer jumps to the
 /// newest window instead of making the chain actor replay arbitrary history.
 #[must_use]
-pub const fn catch_up_range(last: u64, tip: u64) -> Option<(u64, u64)> {
+pub(crate) const fn catch_up_range(last: u64, tip: u64) -> Option<(u64, u64)> {
     if tip <= last {
         return None;
     }

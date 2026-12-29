@@ -1,0 +1,27 @@
+# OSV exceptions for the execution workers and the CosmWasm endpoint.
+#
+# `.github/workflows/osv-scanner.yml` scans the lockfiles of `execution/*` and
+# `contracts/object-layer/cosmwasm` with this file and no other lockfile with
+# it: a finding waived here stays a finding in the node's own graph.
+# `src/tests/advisory_reachability.rs` keeps every id below tied to a crate
+# that is still locked.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0387"
+reason = "crypto-bigint 0.5.5 timing variability on secret integers; k256 0.13 under revm-precompile and cosmwasm-crypto recovers and verifies signatures of public transactions, so no secret integer passes through it. revm 43 pins the k256 0.13 line."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0620"
+reason = "curve25519-dalek 4.1.3 is wrong only on its AVX-512 backend, which this version builds under an explicit nightly cfg that no build here sets. It is locked by cosmwasm-crypto alone, the host crate the contract's tests run on; conformance-nightly shows the wasm build is without it."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0388"
+reason = "derivative unmaintained (a maintenance warning, not a vulnerability); a proc-macro, no runtime surface."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0436"
+reason = "paste unmaintained (a maintenance warning, not a vulnerability); a proc-macro, no runtime surface."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+reason = "chrono unmaintained (a maintenance warning, not a vulnerability); locked for an optional feature of a serde helper that no worker turns on, so it is in no build."

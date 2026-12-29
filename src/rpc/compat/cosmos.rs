@@ -2,10 +2,11 @@
 //! supporting `CosmJS` `SigningCosmWasmClient`.
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
-use crate::core::account::{AccountState, ATTOS_PER_ATOM};
+use crate::core::account::AccountState;
 use crate::execution::coordinator::foreign::cosmos::BUDLUM_COSMOS_CHAIN_ID;
 use crate::execution::coordinator::foreign::ForeignTx;
 use crate::execution::coordinator::state::{NS_WASM_CODE, NS_WASM_CONTRACT, NS_WASM_STORE};
+use crate::rpc::compat::ethereum::EE_UNAVAILABLE;
 use crate::rpc::compat::{
     CompatEffect, CompatListener, CompatMethodClass, CosmosCompatConfig, JsonRpcRequest,
     JsonRpcResponse, PeerQuotaTracker, JSONRPC_INVALID_PARAMS, JSONRPC_LIMIT_EXCEEDED,
@@ -23,7 +24,7 @@ const fn row(name: &'static str, effect: CompatEffect) -> CompatMethodClass {
 }
 
 /// Complete `CometBFT` JSON-RPC method table (all 12 methods).
-pub const COMETBFT_RPC_METHODS: &[CompatMethodClass] = &[
+pub(crate) const COMETBFT_RPC_METHODS: &[CompatMethodClass] = &[
     row("status", CompatEffect::Read),
     row("abci_info", CompatEffect::Read),
     row("abci_query", CompatEffect::Read),
@@ -160,7 +161,9 @@ impl CosmosCompatGateway {
                     );
                 }
                 let data = hex::decode(data_hex).unwrap_or_default();
-                let resp_bytes = execute_abci_query(path, &data, state);
+                let Some(resp_bytes) = execute_abci_query(path, &data, state) else {
+                    return unavailable(id, path, "bud_getAccountProof");
+                };
                 JsonRpcResponse::ok(
                     id,
                     serde_json::json!({
@@ -204,13 +207,9 @@ impl CosmosCompatGateway {
                     .foreign_lane
                     .validate_envelope_readonly(&state.execution_state, &env, 0)
                 {
-                    Ok(tx_hash) => JsonRpcResponse::ok(
-                        id,
-                        serde_json::json!({
-                            "code": 0,
-                            "hash": hex::encode(tx_hash).to_uppercase(),
-                        }),
-                    ),
+                    // The envelope is good, but this gateway hands it to no
+                    // mempool: `code 0` would tell a wallet it was sent.
+                    Ok(_) => unavailable(id, &req.method, "bud_sendRawTransaction"),
                     Err(e) => JsonRpcResponse::err(id, JSONRPC_TX_REJECTED, e.to_string()),
                 }
             }
@@ -227,20 +226,29 @@ impl CosmosCompatGateway {
                         "per_page exceeds max_tx_search_results",
                     );
                 }
-                JsonRpcResponse::ok(id, serde_json::json!({ "txs": [], "total_count": "0" }))
+                unavailable(id, "tx_search", "bud_getTransactionByHash")
             }
-            "validators" => JsonRpcResponse::ok(
-                id,
-                serde_json::json!({ "block_height": h_str, "validators": [] }),
-            ),
-            _ => JsonRpcResponse::ok(id, serde_json::json!({})),
+            "tx" => unavailable(id, "tx", "bud_getTransactionByHash"),
+            "validators" => unavailable(id, "validators", "bud_getStatus"),
+            method => unavailable(id, method, "bud_getBlockByNumber"),
         }
     }
 }
 
-fn execute_abci_query(path: &str, data: &[u8], state: &AccountState) -> Vec<u8> {
-    let _ = ATTOS_PER_ATOM;
-    match path {
+/// The answer for a method this gateway cannot serve. An empty list or a
+/// success code would be an invented fact a client acts on.
+fn unavailable(id: serde_json::Value, what: &str, door: &str) -> JsonRpcResponse {
+    JsonRpcResponse::err(
+        id,
+        EE_UNAVAILABLE,
+        format!("{what}: not served on this RPC surface; use {door}"),
+    )
+}
+
+/// The bytes the state holds for `path`, empty where it holds none; `None`
+/// for a path this gateway cannot answer.
+fn execute_abci_query(path: &str, data: &[u8], state: &AccountState) -> Option<Vec<u8>> {
+    Some(match path {
         "/cosmwasm.wasm.v1.Query/RawContractState" => state
             .execution_state
             .read(NS_WASM_STORE, data)
@@ -263,8 +271,7 @@ fn execute_abci_query(path: &str, data: &[u8], state: &AccountState) -> Vec<u8> 
                     .execution_state
                     .read(NS_WASM_STORE, &sk)
                     .ok()
-                    .flatten()
-                    .unwrap_or_default();
+                    .map(Option::unwrap_or_default);
             }
             Vec::new()
         }
@@ -280,8 +287,8 @@ fn execute_abci_query(path: &str, data: &[u8], state: &AccountState) -> Vec<u8> 
             .ok()
             .flatten()
             .unwrap_or_default(),
-        _ => b"{}".to_vec(),
-    }
+        _ => return None,
+    })
 }
 
 /// Evaluates a Cosmos LCD gRPC-REST request against read-only `state` (`18551`).
@@ -317,7 +324,8 @@ pub fn handle_cosmos_rest(
                 "/cosmwasm.wasm.v1.Query/ContractInfo",
                 rest.as_bytes(),
                 state,
-            );
+            )
+            .unwrap_or_default();
             (
                 200,
                 serde_json::json!({ "data": hex::encode(info) }).to_string(),

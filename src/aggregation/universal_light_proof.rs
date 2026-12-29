@@ -1,75 +1,54 @@
-//! Universal Light Proof (`ULP-1`) succinct multi-domain aggregation.
-//!
-//! Folds `1..=MAX_ULP_DOMAINS` external finality snapshots over 128-bit `BudAir`
-//! FRI-STARKs, `StarkBackend` `MasterProof`, and split-STARK PCS verification.
+//! Universal Light Proof (`ULP-1`): one proof for many external domains.
 //!
 //! WIRING: consumed by [`crate::light_client::LightClient::verify_multi_hop_light_route`]
 //! to verify `1..=MAX_ULP_DOMAINS` heterogeneous external domains in one bundle.
 //!
 //! # Architecture
 //!
-//! A [`UniversalLightProofBundle`] folds `D` (`1 <= D <= MAX_ULP_DOMAINS`)
+//! A [`UniversalLightProofBundle`] states `D` (`1 <= D <= MAX_ULP_DOMAINS`)
 //! finalized [`UlpDomainSnapshot`] records committed under a settlement hub
-//! checkpoint into:
+//! checkpoint. It holds the declared header fields and one proof:
 //!
-//! 1. An in-circuit `BudVM` program ([`compile_ulp_program`]) that range-checks
+//! 1. An in-circuit `BudVM` program ([`compile_ulp_program`]) range-checks
 //!    every 32-bit witness limb, enforces strict 64-bit finality height
 //!    monotonicity (`prev_height < finalized_height`), positive security weight,
 //!    and the 25% (`2_500` bps) per-domain outflow ceiling, and computes both
 //!    `input_hash` and `output_hash` inside the `BudAir` trace (`SWrite[0..16]`).
-//! 2. A Phase 4 [`Claim::Prog`] proven by a real 128-bit Plonky3 `BudAir` STARK
-//!    ([`prove_vm_program`]).
-//! 3. A Phase 5 split-STARK [`UlpPcsBundle`] extracted via
-//!    [`PcsOpeningObject::from_bud_envelope`]: the heavy FRI + Merkle opening
-//!    proof folds off-chain into [`Claim::Poly`], leaving only compact Stage-2
-//!    commitments and opened rows ([`VerifyStarkTx`]) evaluated against
-//!    [`AirRegistry::with_builtins`] (`BudAirEvaluator`).
-//! 4. A single production [`StarkBackend`] `ClaimFrame` (`AggFoldAir` STARK +
-//!    ML-DSA-87 segment attestation) aggregating `[Claim::Prog, Claim::Poly]`
-//!    alongside index-free `O(log C)` [`ClaimMerkleProof`] witnesses and
-//!    `O(log D)` binary Merkle domain inclusion proofs
-//!    ([`UlpDomainInclusionProof`]).
+//! 2. The proof of that run is made under the post-quantum profile
+//!    ([`bud_proof::pq`]) and the light client verifies all of it, FRI
+//!    included. No aggregator, attestation or claim stands between the
+//!    circuit and the light client.
+//! 3. `O(log D)` binary Merkle proofs ([`UlpDomainInclusionProof`]) open single
+//!    domains against the proven root.
 
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-use bincode::Options;
-use bud_vm::{poseidon4_hash, Vm};
+use bud_proof::adapter::{ExecutionPublicInputs, ProofEnvelope};
+use bud_proof::pq::{prove_pq, verify_pq};
+use bud_vm::Vm;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
-use super::air_registry::{bud_air_id, AirRegistry, MAX_BUD_AIR_AUX_BYTES};
-use super::backend::{AggBackend, AggError, TickCtx};
-use super::claim::{Claim, GOLDILOCKS_MODULUS};
-use super::envelope::{Envelope, ObjectKind};
-use super::frame::{ClaimFrame, FrameLimits};
+use super::claim::GOLDILOCKS_MODULUS;
 use super::hash::{h, TAG_ULP_EMPTY, TAG_ULP_INPUT, TAG_ULP_LEAF, TAG_ULP_NODE, TAG_ULP_OUTPUT};
-use super::merkle::{claims_root, prove_claim_inclusion, verify_claim_inclusion, ClaimMerkleProof};
-use super::object::derive_claim;
-use super::params::AggParams;
-use super::pool::PoolItem;
-use super::programs::agg_merge::{program_hash_of, published_writes_digest_many};
+use super::programs::agg_merge::program_hash_of;
 use super::programs::asm::{Asm, Program, Reg, R};
-use super::programs::pcs_claim::{BudAirAuxData, PcsOpeningObject, VerifyStarkTx};
 use super::programs::prog_claim::{
-    prove_vm_program, write_cell, write_digest_cells, ProgClaimError, DIGEST_LIMBS,
+    claim_of_execution, execute_vm_program, write_cell, write_digest_cells, DIGEST_LIMBS,
     DIGEST_LIMBS_U32,
 };
-use super::stark::{StarkBackend, STARK_PARAMETER_SET};
 use crate::core::chain_config::epoch_len_for_chain_id;
-use crate::crypto::scheme::{SchemeId, SchemeStatusRegistry};
 use crate::domain::types::{DomainId, Hash32};
 
 /// Maximum number of external domains aggregated inside a single `ULP-1` circuit.
 pub const MAX_ULP_DOMAINS: usize = 6;
 /// Maximum Merkle path depth accepted for a [`UlpDomainInclusionProof`].
-pub const MAX_ULP_MERKLE_DEPTH: usize = 8;
+const MAX_ULP_MERKLE_DEPTH: usize = 8;
 /// Hard per-domain and per-route settlement outflow ceiling in basis points (25%).
 pub const MAX_ULP_OUTFLOW_BPS: u16 = 2_500;
 /// Highest assigned [`UlpDomainKind`] wire/circuit discriminator (`1..=14`); code 13 is retired.
-///
-/// WIRING: range-checked inside `compile_ulp_program` and [`UlpDomainKind::from_code`].
-pub const MAX_ULP_DOMAIN_KIND_CODE: u8 = 14;
+pub(crate) const MAX_ULP_DOMAIN_KIND_CODE: u8 = 14;
 /// Canonical 32-bit unsigned limb bitmask enforced inside `BudVM`.
 const U32_MASK: u64 = 0xFFFF_FFFF;
 /// Gas ceiling allocated to `BudVM` when proving a `ULP-1` guest trace.
@@ -104,6 +83,32 @@ pub enum UlpDomainKind {
     SimplexBft = 12,
     /// Hash-based STARK / zkVM validity-rollup state-transition finality.
     ZkValidityRollup = 14,
+}
+
+/// How a domain's finality reached the hub, as a light client must read it.
+///
+/// `ULP-1` checks the range and the arithmetic of every snapshot field and
+/// hashes it; it does not verify any family's consensus. A snapshot is
+/// therefore as good as the hub's own verification of that domain, and says
+/// so. `ZkVerified` is reserved for a family whose finality check is a
+/// registered circuit inside the proof (directive T11); no family has one,
+/// and [`UlpDomainSnapshot::validate`] and the circuit refuse it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum UlpVerificationMode {
+    /// The hub verified the domain's finality natively; the proof carries the
+    /// result, not a proof of it.
+    #[default]
+    HubVerified = 1,
+    /// The domain's finality is proven inside the universal proof.
+    ZkVerified = 2,
+}
+
+impl UlpVerificationMode {
+    /// Canonical code absorbed into the leaf digest.
+    #[must_use]
+    pub const fn code(self) -> u64 {
+        self as u64
+    }
 }
 
 impl UlpDomainKind {
@@ -209,6 +214,9 @@ pub struct UlpDomainSnapshot {
     pub pq_attested: bool,
     /// Rolling window outflow utilization in basis points (`0..=2_500`).
     pub outflow_bps: u16,
+    /// Whether the proof verifies this domain's finality or carries the
+    /// hub's verification of it.
+    pub verification_mode: UlpVerificationMode,
 }
 
 impl UlpDomainSnapshot {
@@ -217,7 +225,7 @@ impl UlpDomainSnapshot {
     /// for limb inside [`compile_ulp_program`].
     #[must_use]
     pub fn leaf_hash(&self) -> Hash32 {
-        let mut limbs = Vec::with_capacity(12 + 3 * DIGEST_LIMBS);
+        let mut limbs = Vec::with_capacity(13 + 3 * DIGEST_LIMBS);
         limbs.push(u64::from(self.domain_id));
         limbs.push(u64::from(self.kind.code()));
         limbs.extend_from_slice(&split_u64_limbs(self.external_chain_id));
@@ -226,6 +234,7 @@ impl UlpDomainSnapshot {
         limbs.extend_from_slice(&split_u64_limbs(self.security_weight));
         limbs.push(u64::from(self.outflow_bps));
         limbs.push(u64::from(self.pq_attested));
+        limbs.push(self.verification_mode.code());
         limbs.extend_from_slice(&digest_limbs(&self.state_root));
         limbs.extend_from_slice(&digest_limbs(&self.event_root));
         limbs.extend_from_slice(&digest_limbs(&self.anchor_hash));
@@ -241,6 +250,12 @@ impl UlpDomainSnapshot {
     pub fn validate(&self) -> Result<(), UlpError> {
         if self.domain_id == 0 {
             return Err(UlpError::InvalidDomain("domain_id cannot be zero"));
+        }
+        if self.verification_mode != UlpVerificationMode::HubVerified {
+            return Err(UlpError::InvalidDomain(
+                "no consensus family has a registered in-circuit finality circuit; \
+                 every domain is HubVerified",
+            ));
         }
         if self.finalized_height <= self.prev_height {
             return Err(UlpError::InvalidDomain(
@@ -281,13 +296,9 @@ pub enum UlpError {
     },
     /// `BudVM` guest assembly or `BudAir` STARK proving failed.
     ProgramProof(String),
-    /// Phase 5 split-STARK PCS extraction or Stage-2 algebra verification failed.
-    PcsVerification(String),
-    /// `StarkBackend` frame generation or verification failed.
-    MasterProof(String),
     /// Bound public header, program hash, or hub checkpoint root mismatch.
     BindingMismatch(&'static str),
-    /// Claim or domain Merkle inclusion proof failed.
+    /// Domain Merkle inclusion proof failed.
     InvalidInclusion(&'static str),
 }
 
@@ -304,8 +315,6 @@ impl std::fmt::Display for UlpError {
                 "ULP-1 outflow {observed_bps} bps exceeds ceiling {ceiling_bps} bps"
             ),
             Self::ProgramProof(msg) => write!(f, "ULP-1 BudAir proof failed: {msg}"),
-            Self::PcsVerification(msg) => write!(f, "ULP-1 split-STARK PCS failed: {msg}"),
-            Self::MasterProof(msg) => write!(f, "ULP-1 MasterProof failed: {msg}"),
             Self::BindingMismatch(msg) => write!(f, "ULP-1 binding mismatch: {msg}"),
             Self::InvalidInclusion(msg) => write!(f, "ULP-1 inclusion proof invalid: {msg}"),
         }
@@ -316,7 +325,7 @@ impl std::error::Error for UlpError {}
 
 /// Single sibling step of an `O(log D)` [`UlpDomainInclusionProof`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UlpMerkleStep {
+pub(crate) struct UlpMerkleStep {
     /// Sibling node digest at this level.
     pub sibling: Hash32,
     /// `true` when `sibling` is the left child (`H(TAG_ULP_NODE, sibling, cur)`).
@@ -349,7 +358,7 @@ impl UlpDomainInclusionProof {
     /// # Errors
     ///
     /// Returns [`UlpError`] if `snapshot` fails validation, the proof exceeds
-    /// [`MAX_ULP_MERKLE_DEPTH`], or the folded root does not equal `expected_root`.
+    /// `MAX_ULP_MERKLE_DEPTH`, or the folded root does not equal `expected_root`.
     pub fn verify(
         &self,
         snapshot: &UlpDomainSnapshot,
@@ -454,17 +463,16 @@ pub fn prove_ulp_domain_inclusion(
     Some(UlpDomainInclusionProof { steps })
 }
 
+/// Derives the domain-separating Goldilocks constant of a canonical `BDLM_*`
+/// byte tag.
 #[must_use]
-fn tag_seeds(tag: &[u8]) -> (u64, u64, u64) {
+fn tag_seed(tag: &[u8]) -> u64 {
     let digest = h(&[tag]);
-    let word = |start: usize| -> u64 {
-        let mut bytes = [0u8; 8];
-        if let Some(slice) = digest.get(start..start + 8) {
-            bytes.copy_from_slice(slice);
-        }
-        u64::from_le_bytes(bytes) % GOLDILOCKS_MODULUS
-    };
-    (word(0), word(8), word(16))
+    let mut bytes = [0u8; 8];
+    if let Some(slice) = digest.get(0..8) {
+        bytes.copy_from_slice(slice);
+    }
+    u64::from_le_bytes(bytes) % GOLDILOCKS_MODULUS
 }
 
 #[must_use]
@@ -482,32 +490,22 @@ fn digest_limbs(digest: &Hash32) -> [u64; DIGEST_LIMBS] {
     out
 }
 
+/// The 256-bit digest of `limbs` under `tag`: the machine's wide hash
+/// ([`bud_vm::hash4`]), its four lanes written as little-endian bytes. It is
+/// what the guest computes with [`Asm::hash_begin`], one absorb per pair of
+/// limbs and [`Asm::hash_squeeze_limbs`], so every link of it carries four
+/// field elements. The construction this replaced ran two independent 64-bit
+/// chains.
 #[must_use]
 fn poseidon_sponge_256(tag: &[u8], limbs: &[u64]) -> Hash32 {
-    let (seed_a, seed_b, squeeze_base) = tag_seeds(tag);
-    let mut acc_a = seed_a;
-    for &limb in limbs {
-        acc_a = poseidon4_hash(acc_a, limb);
-    }
-    let mut acc_b = seed_b;
-    for &limb in limbs.iter().rev() {
-        acc_b = poseidon4_hash(acc_b, limb);
-    }
-    let mut out = [0u8; 32];
-    for (i, chunk) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let domain_i = squeeze_base.wrapping_add(i as u64) % GOLDILOCKS_MODULUS;
-        let mixed = poseidon4_hash(poseidon4_hash(acc_a, domain_i), acc_b);
-        let limb32 = (mixed & U32_MASK) as u32;
-        chunk.copy_from_slice(&limb32.to_le_bytes());
-    }
-    out
+    bud_vm::chain_lanes_to_bytes(bud_vm::hash4(tag_seed(tag), limbs))
 }
 
 /// Computes the canonical in-circuit `ULP-1` `input_hash` binding the
 /// settlement hub chain id, canonical settlement epoch, aggregated domain
 /// count, and finalized hub checkpoint root in `O(1)`.
 #[must_use]
-pub fn ulp_input_hash(
+pub(crate) fn ulp_input_hash(
     hub_chain_id: DomainId,
     settlement_epoch: u64,
     domain_count: u32,
@@ -528,7 +526,7 @@ pub fn ulp_input_hash(
 /// `total_security_weight`, aggregate `all_pq_attested` flag, and exact
 /// `max_outflow_bps` in `O(1)`.
 #[must_use]
-pub fn ulp_output_hash(
+pub(crate) fn ulp_output_hash(
     hub_chain_id: DomainId,
     settlement_epoch: u64,
     domain_count: u32,
@@ -577,28 +575,24 @@ fn emit_load_source(a: &mut Asm, dst: Reg, src: LimbSource) {
     }
 }
 
+/// Hash `sources` under `tag` with the wide hash and publish the digest to
+/// storage slots `start_slot..start_slot + 8`.
 fn emit_dual_poseidon_swrite(a: &mut Asm, tag: &[u8], sources: &[LimbSource], start_slot: u32) {
     let [_, r1, r2, _, _, _, _, _, _, _, r10, r11, r12, ..] = R;
-    let (seed_a, seed_b, squeeze_base) = tag_seeds(tag);
-    a.li(r10, seed_a);
-    for &src in sources {
-        emit_load_source(a, r1, src);
-        a.poseidon(r10, r10, r1);
+    a.hash_begin(tag_seed(tag), sources.len() as u64, r1, r2);
+    for pair in sources.chunks(2) {
+        if let Some(first) = pair.first() {
+            emit_load_source(a, r1, *first);
+        }
+        match pair.get(1) {
+            Some(second) => emit_load_source(a, r2, *second),
+            None => a.li(r2, 0),
+        }
+        a.hash_absorb(r1, r2);
     }
-    a.li(r11, seed_b);
-    for &src in sources.iter().rev() {
-        emit_load_source(a, r1, src);
-        a.poseidon(r11, r11, r1);
-    }
-    a.li(r12, U32_MASK);
-    for i in 0..DIGEST_LIMBS_U32 {
-        let domain_i = squeeze_base.wrapping_add(u64::from(i)) % GOLDILOCKS_MODULUS;
-        a.li(r1, domain_i);
-        a.poseidon(r2, r10, r1);
-        a.poseidon(r2, r2, r11);
-        a.and(r2, r2, r12);
-        a.swrite(start_slot + i, r2);
-    }
+    a.hash_squeeze_limbs(r10, r2, r12, r11, |a, i, limb| {
+        a.swrite(start_slot + i, limb);
+    });
 }
 
 fn emit_nonzero_digest_sub(a: &mut Asm, ptr_reg: Reg) {
@@ -614,61 +608,43 @@ fn emit_nonzero_digest_sub(a: &mut Asm, ptr_reg: Reg) {
     a.ret();
 }
 
+/// Subroutine: the leaf digest of the `leaf_cells` limbs at `src_ptr`, stored
+/// at `dst_ptr`.
 fn emit_leaf_poseidon_sub(a: &mut Asm, src_ptr: Reg, dst_ptr: Reg, leaf_cells: u64) {
     let [_, r1, r2, _, _, _, _, _, _, _, r10, r11, r12, ..] = R;
-    let (seed_a, seed_b, squeeze_base) = tag_seeds(TAG_ULP_LEAF);
-    a.li(r10, seed_a);
-    for idx in 0..leaf_cells {
+    a.hash_begin(tag_seed(TAG_ULP_LEAF), leaf_cells, r1, r2);
+    let mut idx = 0;
+    while idx < leaf_cells {
         a.load(r1, src_ptr, idx);
-        a.poseidon(r10, r10, r1);
+        if idx + 1 < leaf_cells {
+            a.load(r2, src_ptr, idx + 1);
+        } else {
+            a.li(r2, 0);
+        }
+        a.hash_absorb(r1, r2);
+        idx += 2;
     }
-    a.li(r11, seed_b);
-    for idx in (0..leaf_cells).rev() {
-        a.load(r1, src_ptr, idx);
-        a.poseidon(r11, r11, r1);
-    }
-    a.li(r12, U32_MASK);
-    for i in 0..DIGEST_LIMBS_U32 {
-        let domain_i = squeeze_base.wrapping_add(u64::from(i)) % GOLDILOCKS_MODULUS;
-        a.li(r1, domain_i);
-        a.poseidon(r2, r10, r1);
-        a.poseidon(r2, r2, r11);
-        a.and(r2, r2, r12);
-        a.store(dst_ptr, u64::from(i), r2);
-    }
+    a.hash_squeeze_limbs(r10, r2, r12, r11, |a, i, limb| {
+        a.store(dst_ptr, u64::from(i), limb);
+    });
     a.ret();
 }
 
+/// Subroutine: the node digest of the two child digests at `left_ptr` and
+/// `right_ptr`, stored at `dst_ptr`.
 fn emit_node_poseidon_sub(a: &mut Asm, left_ptr: Reg, right_ptr: Reg, dst_ptr: Reg) {
     let [_, r1, r2, _, _, _, _, _, _, _, r10, r11, r12, ..] = R;
-    let (seed_a, seed_b, squeeze_base) = tag_seeds(TAG_ULP_NODE);
-    a.li(r10, seed_a);
-    for idx in 0..DIGEST_LIMBS as u64 {
-        a.load(r1, left_ptr, idx);
-        a.poseidon(r10, r10, r1);
+    a.hash_begin(tag_seed(TAG_ULP_NODE), 2 * DIGEST_LIMBS as u64, r1, r2);
+    for ptr in [left_ptr, right_ptr] {
+        for idx in (0..DIGEST_LIMBS as u64).step_by(2) {
+            a.load(r1, ptr, idx);
+            a.load(r2, ptr, idx + 1);
+            a.hash_absorb(r1, r2);
+        }
     }
-    for idx in 0..DIGEST_LIMBS as u64 {
-        a.load(r1, right_ptr, idx);
-        a.poseidon(r10, r10, r1);
-    }
-    a.li(r11, seed_b);
-    for idx in (0..DIGEST_LIMBS as u64).rev() {
-        a.load(r1, right_ptr, idx);
-        a.poseidon(r11, r11, r1);
-    }
-    for idx in (0..DIGEST_LIMBS as u64).rev() {
-        a.load(r1, left_ptr, idx);
-        a.poseidon(r11, r11, r1);
-    }
-    a.li(r12, U32_MASK);
-    for i in 0..DIGEST_LIMBS_U32 {
-        let domain_i = squeeze_base.wrapping_add(u64::from(i)) % GOLDILOCKS_MODULUS;
-        a.li(r1, domain_i);
-        a.poseidon(r2, r10, r1);
-        a.poseidon(r2, r2, r11);
-        a.and(r2, r2, r12);
-        a.store(dst_ptr, u64::from(i), r2);
-    }
+    a.hash_squeeze_limbs(r10, r2, r12, r11, |a, i, limb| {
+        a.store(dst_ptr, u64::from(i), limb);
+    });
     a.ret();
 }
 
@@ -688,6 +664,7 @@ struct DomainCells {
     security_weight: u64,
     outflow_bps: u64,
     pq_flag: u64,
+    verification_mode: u64,
     state_root: u64,
     event_root: u64,
     anchor_hash: u64,
@@ -695,8 +672,6 @@ struct DomainCells {
 
 #[derive(Debug, Clone)]
 struct UlpCells {
-    first_cell: u64,
-    total_cells: u64,
     epoch: u64,
     hub_checkpoint_root: u64,
     domains_merkle_root: u64,
@@ -740,7 +715,7 @@ pub fn compile_ulp_program(
         .map_err(|_| UlpError::InvalidDomainSet("domain_count overflow"))?;
     let [_, r1, r2, r3, r4, r5, r6, r7, r8, r9, _, _, r12, r13, r14, r15, r16, _, _, _, r20, r21, r22, r23, ..] =
         R;
-    let domain_leaf_cells = 12u64 + 3 * (DIGEST_LIMBS as u64);
+    let domain_leaf_cells = 13u64 + 3 * (DIGEST_LIMBS as u64);
 
     let mut a = Asm::new();
     let nonzero_sub = a.label();
@@ -764,6 +739,7 @@ pub fn compile_ulp_program(
             security_weight: a.alloc(2),
             outflow_bps: a.alloc(1),
             pq_flag: a.alloc(1),
+            verification_mode: a.alloc(1),
             state_root: a.alloc(DIGEST_LIMBS as u64),
             event_root: a.alloc(DIGEST_LIMBS as u64),
             anchor_hash: a.alloc(DIGEST_LIMBS as u64),
@@ -882,6 +858,12 @@ pub fn compile_ulp_program(
         a.lt(r5, r1, r2);
         a.assert(r5);
         a.and(r8, r8, r1);
+
+        // The proof verifies no family's consensus: every domain is HubVerified.
+        a.load_abs(r1, dc.verification_mode);
+        a.li(r2, UlpVerificationMode::HubVerified.code());
+        a.eq(r5, r1, r2);
+        a.assert(r5);
     }
 
     // Bind aggregate all_pq_flag, exact max_outflow_bps, and exact total_security_weight.
@@ -978,8 +960,6 @@ pub fn compile_ulp_program(
         hub_chain_id,
         domain_count,
         cells: UlpCells {
-            first_cell: epoch,
-            total_cells,
             epoch,
             hub_checkpoint_root,
             domains_merkle_root,
@@ -991,28 +971,18 @@ pub fn compile_ulp_program(
     })
 }
 
+/// The machine the guest runs on.
+fn ulp_vm() -> Vm {
+    Vm::new(usize::try_from(ULP_VM_GAS_LIMIT).unwrap_or(usize::MAX))
+}
+
 fn write_u64_cells(vm: &mut Vm, base: u64, value: u64) {
     let [lo, hi] = split_u64_limbs(value);
     write_cell(vm, base, lo);
     write_cell(vm, base + 1, hi);
 }
 
-/// Compact Phase 5 split-STARK witness carried in [`UniversalLightProofBundle`].
-///
-/// The heavy FRI + Merkle opening proof is omitted: Stage 1 ran once inside the
-/// aggregator and folded into `poly_claim`, while Stage 2 runs directly on
-/// `statement` via [`AirRegistry::with_builtins`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UlpPcsBundle {
-    /// Lightweight commitments, public inputs, and opened trace/quotient rows.
-    pub statement: VerifyStarkTx,
-    /// Derived `Claim::Poly` included in `master_frame`.
-    pub poly_claim: Claim,
-    /// Index-free `O(log C)` Merkle inclusion of `poly_claim` in `master_frame`.
-    pub poly_claim_inclusion: ClaimMerkleProof,
-}
-
-/// Succinct `ULP-1` multi-domain light-client proof bundle.
+/// `ULP-1` multi-domain light-client proof bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UniversalLightProofBundle {
     /// Compiled `ULP-1` guest program hash.
@@ -1033,18 +1003,16 @@ pub struct UniversalLightProofBundle {
     pub all_pq_attested: bool,
     /// Maximum per-domain outflow in basis points (`<= MAX_ULP_OUTFLOW_BPS`).
     pub max_outflow_bps: u16,
-    /// In-circuit Poseidon `input_hash` (four-limb digest) of `Claim::Prog`.
+    /// In-circuit Poseidon `input_hash` (four-limb digest) the guest publishes.
     pub input_hash: Hash32,
-    /// In-circuit Poseidon `output_hash` (four-limb digest) of `Claim::Prog`.
+    /// In-circuit Poseidon `output_hash` (four-limb digest) the guest publishes.
     pub output_hash: Hash32,
-    /// Merkle root of `master_frame.claims` for `O(log C)` claim-inclusion checks.
-    pub claims_merkle_root: Hash32,
-    /// Index-free `O(log C)` inclusion of `Claim::Prog` inside `claims_merkle_root`.
-    pub prog_claim_inclusion: ClaimMerkleProof,
-    /// Phase 5 split-STARK Stage-2 statement and `Claim::Poly` inclusion witness.
-    pub pcs_bundle: UlpPcsBundle,
-    /// Production `StarkBackend` `MasterProof` covering `Claim::Prog` + `Claim::Poly`.
-    pub master_frame: ClaimFrame,
+    /// The guest program words; their hash is `program_hash`.
+    pub program: Vec<u64>,
+    /// Public inputs of the guest run.
+    pub public_inputs: ExecutionPublicInputs,
+    /// Proof of the guest run under the post-quantum profile.
+    pub proof: ProofEnvelope,
 }
 
 /// Measured proof sizes and latencies returned alongside a proven `ULP-1` bundle.
@@ -1052,16 +1020,10 @@ pub struct UniversalLightProofBundle {
 pub struct UlpMetrics {
     /// Number of external domains folded into the proof.
     pub domain_count: usize,
-    /// Wall-clock proving latency (guest + `BudAir` + split-STARK + `MasterProof`) in ms.
+    /// Wall-clock proving latency in ms.
     pub prove_ms: u128,
-    /// Compressed Phase 4 `StarkProofObject` size in bytes (full FRI proof).
-    pub stark_object_bytes: usize,
-    /// Off-chain Phase 5 `PcsOpeningObject` size in bytes (absorbed by aggregator).
-    pub pcs_object_bytes: usize,
-    /// On-chain / light-client Phase 5 `VerifyStarkTx` size in bytes (no FRI proof).
-    pub verify_stark_tx_bytes: usize,
-    /// Wire-encoded `StarkBackend` `ClaimFrame` (`MasterProof`) size in bytes.
-    pub master_frame_bytes: usize,
+    /// Size of the proof in bytes.
+    pub proof_bytes: usize,
     /// `BudVM` trace step count before power-of-two padding.
     pub vm_trace_steps: usize,
 }
@@ -1096,7 +1058,7 @@ pub struct VerifiedUlpHeader {
 ///
 /// Returns [`UlpError`] if empty, larger than [`MAX_ULP_DOMAINS`], containing
 /// duplicate `domain_id` values, or failing per-domain validation.
-pub fn canonicalize_ulp_domains(
+fn canonicalize_ulp_domains(
     snapshots: &[UlpDomainSnapshot],
 ) -> Result<Vec<UlpDomainSnapshot>, UlpError> {
     if snapshots.is_empty() || snapshots.len() > MAX_ULP_DOMAINS {
@@ -1118,28 +1080,20 @@ pub fn canonicalize_ulp_domains(
     Ok(sorted)
 }
 
-/// Proves a full `ULP-1` bundle over `1..=MAX_ULP_DOMAINS` finalized external
-/// domain snapshots, producing:
-/// - a real 128-bit `BudAir` FRI-STARK `Claim::Prog`,
-/// - a real Phase 5 split-STARK `UlpPcsBundle` (`Claim::Poly` + `VerifyStarkTx`),
-/// - a production `StarkBackend` `MasterProof` (`ClaimFrame`) with `O(log C)`
-///   inclusion proofs, and
-/// - sorted canonical domain snapshots ready for [`prove_ulp_domain_inclusion`].
+/// Proves an `ULP-1` bundle over `1..=MAX_ULP_DOMAINS` finalized external
+/// domain snapshots. Also returns the sorted snapshots, ready for
+/// [`prove_ulp_domain_inclusion`].
 ///
 /// Convenience: kept for the CLI and `ULP-1` relayer prover pipeline.
 ///
 /// # Errors
 ///
-/// Returns [`UlpError`] if any snapshot invariant fails, `BudAir` proving fails,
-/// PCS extraction fails, or `StarkBackend` tick aggregation fails.
+/// Returns [`UlpError`] if any snapshot invariant or `BudAir` proving fails.
 pub fn prove_universal_light_proof(
     compiled: &UlpProgram,
     settlement_epoch: u64,
     hub_checkpoint_root: Hash32,
     snapshots: &[UlpDomainSnapshot],
-    aggregator: &TickCtx,
-    tick_number: u64,
-    registry: &SchemeStatusRegistry,
 ) -> Result<
     (
         UniversalLightProofBundle,
@@ -1186,10 +1140,8 @@ pub fn prove_universal_light_proof(
         max_outflow_bps,
     );
 
-    // Populate witness cells and prove real 128-bit BudAir FRI-STARK.
-    let mut vm = Vm::new(usize::try_from(ULP_VM_GAS_LIMIT).unwrap_or(usize::MAX));
-    let _ = compiled.cells.first_cell;
-    let _ = compiled.cells.total_cells;
+    // Populate the witness cells, run the guest and prove the run.
+    let mut vm = ulp_vm();
     write_u64_cells(&mut vm, compiled.cells.epoch, settlement_epoch);
     write_digest_cells(
         &mut vm,
@@ -1225,126 +1177,24 @@ pub fn prove_universal_light_proof(
         write_u64_cells(&mut vm, dc.security_weight, snap.security_weight);
         write_cell(&mut vm, dc.outflow_bps, u64::from(snap.outflow_bps));
         write_cell(&mut vm, dc.pq_flag, u64::from(snap.pq_attested));
+        write_cell(&mut vm, dc.verification_mode, snap.verification_mode.code());
         write_digest_cells(&mut vm, dc.state_root, &snap.state_root);
         write_digest_cells(&mut vm, dc.event_root, &snap.event_root);
         write_digest_cells(&mut vm, dc.anchor_hash, &snap.anchor_hash);
     }
 
-    let stark_obj = prove_vm_program(
+    let public_inputs = execute_vm_program(
         &compiled.program.code,
         &mut vm,
         input_hash,
         output_hash,
         compiled.hub_chain_id,
     )
-    .map_err(|e: ProgClaimError| UlpError::ProgramProof(e.to_string()))?;
+    .map_err(|e| UlpError::ProgramProof(e.to_string()))?;
+    let proof = prove_pq(&vm.trace, &public_inputs, &compiled.program.code)
+        .map_err(|e| UlpError::ProgramProof(format!("{e:?}")))?;
     let vm_trace_steps = vm.trace.len();
-    let stark_payload = stark_obj
-        .encode()
-        .map_err(|e| UlpError::ProgramProof(e.to_string()))?;
-    let stark_object_bytes = stark_payload.len();
-
-    // Extract Phase 5 split-STARK PCS opening and lightweight VerifyStarkTx.
-    let pcs_obj = PcsOpeningObject::from_bud_envelope(
-        &stark_obj.proof_envelope,
-        &stark_obj.program,
-        &stark_obj.public_inputs,
-    )
-    .map_err(|e| UlpError::PcsVerification(format!("from_bud_envelope: {e:?}")))?;
-    let pcs_payload = pcs_obj
-        .encode()
-        .map_err(|e| UlpError::PcsVerification(format!("pcs encode: {e:?}")))?;
-    let pcs_object_bytes = pcs_payload.len();
-
-    let aux = BudAirAuxData {
-        program: stark_obj.program.clone(),
-        expected_inputs: stark_obj.public_inputs,
-    };
-    let aux_bytes = bincode::DefaultOptions::new()
-        .with_limit(MAX_BUD_AIR_AUX_BYTES)
-        .serialize(&aux)
-        .map_err(|e| UlpError::PcsVerification(format!("aux encode: {e}")))?;
-    let statement = pcs_obj.to_verify_stark_tx(bud_air_id(), aux_bytes);
-    let verify_stark_tx_bytes = bincode::DefaultOptions::new()
-        .with_limit(MAX_BUD_AIR_AUX_BYTES * 2)
-        .serialize(&statement)
-        .map_or(0, |b| b.len());
-
-    let anchor_tx_hash = h(&[
-        TAG_ULP_OUTPUT,
-        &compiled.hub_chain_id.to_be_bytes(),
-        &settlement_epoch.to_be_bytes(),
-        &hub_checkpoint_root,
-        &domains_merkle_root,
-    ]);
-    let prog_env = Envelope {
-        domain: compiled.hub_chain_id,
-        tx_hash: anchor_tx_hash,
-        kind: ObjectKind::StarkProof,
-        scheme: SchemeId(0),
-        payload: stark_payload,
-    };
-    let pcs_env = Envelope {
-        domain: compiled.hub_chain_id,
-        tx_hash: anchor_tx_hash,
-        kind: ObjectKind::PcsOpening,
-        scheme: SchemeId(0),
-        payload: pcs_payload,
-    };
-    let prog_claim = derive_claim(registry, &prog_env)
-        .map_err(|e| UlpError::ProgramProof(format!("derive Claim::Prog: {e:?}")))?;
-    let poly_claim = derive_claim(registry, &pcs_env)
-        .map_err(|e| UlpError::PcsVerification(format!("derive Claim::Poly: {e:?}")))?;
-
-    let _ = tick_number;
-    let items = vec![
-        PoolItem {
-            envelope: prog_env,
-            claim: prog_claim.clone(),
-        },
-        PoolItem {
-            envelope: pcs_env,
-            claim: poly_claim.clone(),
-        },
-    ];
-
-    let default_params = AggParams::default();
-    let backend = StarkBackend::new(
-        registry.clone(),
-        FrameLimits::from(&default_params),
-        STARK_PARAMETER_SET,
-    );
-    if aggregator.domain != compiled.hub_chain_id {
-        return Err(UlpError::MasterProof(String::from(
-            "the aggregator context names another domain than the hub",
-        )));
-    }
-    let master_frame = backend
-        .prove_tick(aggregator, &items)
-        .map_err(|e: AggError| UlpError::MasterProof(e.to_string()))?;
-    let master_frame_bytes = master_frame.encode().len();
-
-    let claim_digests: Vec<Hash32> = master_frame
-        .claims
-        .iter()
-        .map(|c| c.digest(compiled.hub_chain_id))
-        .collect();
-    let claims_merkle_root = claims_root(&claim_digests)
-        .map_err(|_| UlpError::InvalidInclusion("empty claims in MasterProof"))?;
-    let prog_digest = prog_claim.digest(compiled.hub_chain_id);
-    let poly_digest = poly_claim.digest(compiled.hub_chain_id);
-    let prog_idx = claim_digests
-        .iter()
-        .position(|d| *d == prog_digest)
-        .ok_or(UlpError::InvalidInclusion("missing Claim::Prog in frame"))?;
-    let poly_idx = claim_digests
-        .iter()
-        .position(|d| *d == poly_digest)
-        .ok_or(UlpError::InvalidInclusion("missing Claim::Poly in frame"))?;
-    let prog_claim_inclusion = prove_claim_inclusion(&claim_digests, prog_idx)
-        .map_err(|_| UlpError::InvalidInclusion("failed proving Claim::Prog inclusion"))?;
-    let poly_claim_inclusion = prove_claim_inclusion(&claim_digests, poly_idx)
-        .map_err(|_| UlpError::InvalidInclusion("failed proving Claim::Poly inclusion"))?;
+    let proof_bytes = proof.proof_bytes.len();
 
     let prove_ms = started.elapsed().as_millis();
 
@@ -1360,48 +1210,19 @@ pub fn prove_universal_light_proof(
         max_outflow_bps,
         input_hash,
         output_hash,
-        claims_merkle_root,
-        prog_claim_inclusion,
-        pcs_bundle: UlpPcsBundle {
-            statement,
-            poly_claim,
-            poly_claim_inclusion,
-        },
-        master_frame,
+        program: compiled.program.code.clone(),
+        public_inputs,
+        proof,
     };
     let metrics = UlpMetrics {
         domain_count: sorted.len(),
         prove_ms,
-        stark_object_bytes,
-        pcs_object_bytes,
-        verify_stark_tx_bytes,
-        master_frame_bytes,
+        proof_bytes,
         vm_trace_steps,
     };
     Ok((bundle, sorted, metrics))
 }
 
-/// Opens and cryptographically verifies a [`UniversalLightProofBundle`] against
-/// the pinned `ULP-1` program hash, settlement hub chain id, and finalized hub
-/// checkpoint root.
-///
-/// Checks:
-/// 1. Domain count bounds (`1..=MAX_ULP_DOMAINS`), 25% outflow ceiling, and
-///    constant-time binding to `expected_program_hash`, `expected_hub_chain_id`,
-///    and `expected_hub_checkpoint_root`.
-/// 2. Production [`StarkBackend::verify`] on `bundle.master_frame` (128-bit
-///    `AggFoldAir` STARK + ML-DSA-87 segment attestation).
-/// 3. `O(log C)` Merkle inclusion of both `Claim::Prog` and `Claim::Poly`
-///    inside `bundle.claims_merkle_root == claims_root(master_frame.claims)`.
-/// 4. Phase 5 Stage-2 `BudAirEvaluator` constraint evaluation via
-///    [`AirRegistry::with_builtins`], verifying that the exact `ULP-1` program
-///    executed with `exit_code == 0`, `chain_id == expected_hub_chain_id`, and
-///    published `(input_hash, output_hash)` to `SWrite[0..16]`.
-///
-/// # Errors
-///
-/// Returns [`UlpError`] on any failed binding, STARK proof, Merkle inclusion,
-/// outflow bound, or `BudAir` algebraic constraint check.
 /// [`open_universal_light_proof`] with the full snapshot set: every header
 /// field the bundle declares is re-derived through the canonical mirror
 /// hashes and required to equal the in-circuit published statement, so
@@ -1428,7 +1249,6 @@ pub fn open_universal_light_proof_with_snapshots(
     expected_hub_checkpoint_root: &Hash32,
     expected_settlement_epoch: u64,
     snapshots: &[UlpDomainSnapshot],
-    registry: &SchemeStatusRegistry,
 ) -> Result<VerifiedUlpHeader, UlpError> {
     let sorted = canonicalize_ulp_domains(snapshots)?;
     if sorted.len() != usize::try_from(bundle.domain_count).unwrap_or(usize::MAX) {
@@ -1460,12 +1280,11 @@ pub fn open_universal_light_proof_with_snapshots(
         expected_hub_chain_id,
         expected_hub_checkpoint_root,
         expected_settlement_epoch,
-        registry,
     )
 }
 
-/// Opens and cryptographically verifies a [`UniversalLightProofBundle`] in
-/// succinct `O(1)` time against the pinned `ULP-1` program hash, settlement hub
+/// Verifies a [`UniversalLightProofBundle`] in time independent of the number
+/// of domains, FRI included, against the pinned `ULP-1` program hash, settlement hub
 /// chain id, finalized hub checkpoint root, and canonical settlement epoch.
 ///
 /// Re-derives both `input_hash` and `output_hash` directly from the trusted
@@ -1477,15 +1296,14 @@ pub fn open_universal_light_proof_with_snapshots(
 ///
 /// # Errors
 ///
-/// Returns [`UlpError`] on any failed binding, STARK proof, Merkle inclusion,
-/// outflow bound, or `BudAir` algebraic constraint check.
+/// Returns [`UlpError`] on any failed binding or outflow bound, or when the
+/// proof does not verify.
 pub fn open_universal_light_proof(
     bundle: &UniversalLightProofBundle,
     expected_program_hash: &Hash32,
     expected_hub_chain_id: DomainId,
     expected_hub_checkpoint_root: &Hash32,
     expected_settlement_epoch: u64,
-    registry: &SchemeStatusRegistry,
 ) -> Result<VerifiedUlpHeader, UlpError> {
     if bundle.settlement_epoch != expected_settlement_epoch {
         return Err(UlpError::BindingMismatch(
@@ -1559,119 +1377,33 @@ pub fn open_universal_light_proof(
         ));
     }
 
-    // 1. Verify the succinct StarkBackend MasterProof.
-    let default_params = AggParams::default();
-    let backend = StarkBackend::new(
-        registry.clone(),
-        FrameLimits::from(&default_params),
-        STARK_PARAMETER_SET,
-    );
-    backend
-        .verify(&bundle.master_frame, expected_hub_chain_id)
-        .map_err(|e| UlpError::MasterProof(e.to_string()))?;
-
-    // 2. Verify canonical claims root and O(log C) inclusions for Claim::Prog & Claim::Poly.
-    let frame_digests: Vec<Hash32> = bundle
-        .master_frame
-        .claims
-        .iter()
-        .map(|c| c.digest(expected_hub_chain_id))
-        .collect();
-    let actual_claims_root = claims_root(&frame_digests)
-        .map_err(|_| UlpError::InvalidInclusion("empty claims in verified MasterProof"))?;
-    if !bool::from(actual_claims_root.ct_eq(&bundle.claims_merkle_root)) {
-        return Err(UlpError::InvalidInclusion(
-            "claims_merkle_root does not match verified MasterProof",
-        ));
-    }
-    let expected_prog_claim = Claim::Prog {
-        program_hash: *expected_program_hash,
-        input_hash: expected_input,
-        output_hash: expected_output,
-    };
-    let prog_digest = expected_prog_claim.digest(expected_hub_chain_id);
-    if !verify_claim_inclusion(
-        &prog_digest,
-        &bundle.prog_claim_inclusion,
-        &bundle.claims_merkle_root,
-    ) {
-        return Err(UlpError::InvalidInclusion(
-            "Claim::Prog inclusion proof failed against MasterProof",
-        ));
-    }
-    if !matches!(bundle.pcs_bundle.poly_claim, Claim::Poly { .. }) {
-        return Err(UlpError::InvalidInclusion(
-            "pcs_bundle.poly_claim is not Claim::Poly",
-        ));
-    }
-    let poly_digest = bundle.pcs_bundle.poly_claim.digest(expected_hub_chain_id);
-    if !verify_claim_inclusion(
-        &poly_digest,
-        &bundle.pcs_bundle.poly_claim_inclusion,
-        &bundle.claims_merkle_root,
-    ) {
-        return Err(UlpError::InvalidInclusion(
-            "Claim::Poly inclusion proof failed against MasterProof",
-        ));
-    }
-
-    // 3. Bind BudAirAuxData inside VerifyStarkTx to exact program_hash, hub_chain_id,
-    //    exit_code == 0, and SWrite commitment to (expected_input, expected_output).
-    if bundle.pcs_bundle.statement.air_id != bud_air_id() {
-        return Err(UlpError::PcsVerification(
-            "VerifyStarkTx air_id is not bud_air_id".into(),
-        ));
-    }
-    let aux_len = u64::try_from(bundle.pcs_bundle.statement.air_aux_data.len())
-        .map_err(|_| UlpError::PcsVerification("aux len overflow".into()))?;
-    if aux_len == 0 || aux_len > MAX_BUD_AIR_AUX_BYTES {
-        return Err(UlpError::PcsVerification("aux len out of bounds".into()));
-    }
-    let aux: BudAirAuxData = bincode::DefaultOptions::new()
-        .with_limit(aux_len)
-        .reject_trailing_bytes()
-        .deserialize(&bundle.pcs_bundle.statement.air_aux_data)
-        .map_err(|e| UlpError::PcsVerification(format!("aux decode: {e}")))?;
-    let aux_prog_hash = program_hash_of(&aux.program);
-    let expected_writes = published_writes_digest_many(&[&expected_input, &expected_output]);
-    if !bool::from(aux_prog_hash.ct_eq(expected_program_hash))
-        || !bool::from(
-            aux.expected_inputs
-                .program_hash
-                .ct_eq(expected_program_hash),
-        )
-        || aux.expected_inputs.chain_id != u64::from(expected_hub_chain_id)
-        || aux.expected_inputs.exit_code != 0
-        || !bool::from(
-            aux.expected_inputs
-                .state_writes_digest
-                .ct_eq(&expected_writes),
-        )
-        || !bool::from(aux.expected_inputs.final_state_root.ct_eq(&expected_writes))
+    // The run has to be of this program, on this hub, on the machine this
+    // circuit runs on, and to have published exactly the two digests above.
+    let refuse = |e: &str| UlpError::ProgramProof(e.to_string());
+    let vm = ulp_vm();
+    if bundle.public_inputs.gas_limit != vm.gas_limit
+        || bundle.public_inputs.memory_words != vm.memory_words()
     {
-        return Err(UlpError::PcsVerification(
-            "BudAir public inputs do not bind (program_hash, hub_chain_id, input_hash, output_hash)"
-                .into(),
-        ));
+        return Err(refuse("the proof is of another machine"));
     }
-
-    // 4. Run Stage-2 BudAir algebra verification and match re-derived Claim::Poly.
-    let air_registry = AirRegistry::with_builtins();
-    let mut proven = BTreeSet::new();
-    proven.insert(poly_digest);
-    let derived_poly = air_registry
-        .verify_stark_tx(
-            expected_hub_chain_id,
-            &bundle.pcs_bundle.statement,
-            &[poly_digest],
-            &proven,
-        )
-        .map_err(|e| UlpError::PcsVerification(e.to_string()))?;
-    if derived_poly != bundle.pcs_bundle.poly_claim {
-        return Err(UlpError::PcsVerification(
-            "re-derived Claim::Poly does not match proven Claim::Poly".into(),
-        ));
+    if !bool::from(program_hash_of(&bundle.program).ct_eq(expected_program_hash)) {
+        return Err(refuse("the proof is of another program"));
     }
+    claim_of_execution(
+        expected_hub_chain_id,
+        &bundle.program,
+        &expected_input,
+        &expected_output,
+        &bundle.public_inputs,
+    )
+    .map_err(|_| refuse("the public inputs do not bind the statement"))?;
+    verify_pq(
+        &bundle.proof,
+        &bundle.public_inputs,
+        &bundle.program,
+        bud_isa::MainnetActivation::default(),
+    )
+    .map_err(|e| UlpError::ProgramProof(format!("{e:?}")))?;
 
     Ok(VerifiedUlpHeader {
         hub_chain_id: expected_hub_chain_id,
@@ -1687,7 +1419,44 @@ pub fn open_universal_light_proof(
 
 #[cfg(test)]
 mod modern_domain_kind_tests {
+    use super::super::programs::prog_claim::prove_vm_program;
     use super::*;
+
+    fn hub_snapshot() -> UlpDomainSnapshot {
+        UlpDomainSnapshot {
+            domain_id: 9,
+            external_chain_id: 900,
+            kind: UlpDomainKind::TendermintBft,
+            prev_height: 10,
+            finalized_height: 11,
+            state_root: [0x31; 32],
+            event_root: [0x32; 32],
+            anchor_hash: [0x33; 32],
+            security_weight: 5,
+            pq_attested: false,
+            outflow_bps: 100,
+            verification_mode: UlpVerificationMode::HubVerified,
+        }
+    }
+
+    /// Directive T11: the snapshot says how the domain's finality reached the
+    /// hub, the leaf digest commits to it, and a snapshot that claims a proven
+    /// finality check is refused while no family has one.
+    #[test]
+    fn verification_mode_is_committed_and_zk_verified_is_refused() {
+        let hub = hub_snapshot();
+        assert!(hub.validate().is_ok());
+        let zk = UlpDomainSnapshot {
+            verification_mode: UlpVerificationMode::ZkVerified,
+            ..hub
+        };
+        assert!(zk.validate().is_err());
+        assert_ne!(hub.leaf_hash(), zk.leaf_hash());
+        assert_eq!(
+            UlpVerificationMode::default(),
+            UlpVerificationMode::HubVerified
+        );
+    }
 
     #[test]
     fn ulp_expected_settlement_epoch_matches_consensus_derivation() {
@@ -1734,18 +1503,13 @@ mod modern_domain_kind_tests {
                     security_weight: weight,
                     pq_attested: true,
                     outflow_bps: 400,
+                    verification_mode: UlpVerificationMode::HubVerified,
                 }
             })
             .collect();
 
         let compiled = compile_ulp_program(45_262, snapshots.len()).expect("compile ULP-1");
         let hub_root = [0xAB; 32];
-        let ctx = TickCtx::from_seed(
-            compiled.hub_chain_id,
-            &zeroize::Zeroizing::new([0xCD; 32]),
-            budlum_budl::lms::LmsHeight::H5,
-        );
-        let registry = SchemeStatusRegistry::genesis();
 
         // Hub checkpoint height 25 on devnet (epoch length 10) -> canonical epoch 2.
         const CHECKPOINT_HEIGHT: u64 = 25;
@@ -1753,16 +1517,9 @@ mod modern_domain_kind_tests {
         assert_eq!(expected_epoch, 2);
 
         // Prove with the canonical epoch.
-        let (bundle, _sorted, _metrics) = prove_universal_light_proof(
-            &compiled,
-            expected_epoch,
-            hub_root,
-            &snapshots,
-            &ctx,
-            12,
-            &registry,
-        )
-        .expect("prove ULP-1");
+        let (bundle, _sorted, _metrics) =
+            prove_universal_light_proof(&compiled, expected_epoch, hub_root, &snapshots)
+                .expect("prove ULP-1");
 
         // Honest epoch verifies.
         open_universal_light_proof(
@@ -1771,12 +1528,11 @@ mod modern_domain_kind_tests {
             45_262,
             &hub_root,
             expected_epoch,
-            &registry,
         )
         .expect("canonical epoch verifies");
 
         // A prover that declares a different epoch is refused.
-        let mut lied = bundle.clone();
+        let mut lied = bundle;
         lied.settlement_epoch = expected_epoch + 1;
         let result = open_universal_light_proof(
             &lied,
@@ -1784,7 +1540,6 @@ mod modern_domain_kind_tests {
             45_262,
             &hub_root,
             expected_epoch,
-            &registry,
         );
         assert!(
             result.is_err(),
@@ -1846,6 +1601,7 @@ mod modern_domain_kind_tests {
                     security_weight: weight,
                     pq_attested: true,
                     outflow_bps: 400 + u16::try_from(i * 50).expect("fits u16"),
+                    verification_mode: UlpVerificationMode::HubVerified,
                 }
             })
             .collect();
@@ -1871,37 +1627,18 @@ mod modern_domain_kind_tests {
 
         let compiled = compile_ulp_program(45_261, snapshots.len()).expect("compile ULP-1");
         let hub_root = [0xAB; 32];
-        let ctx = TickCtx::from_seed(
-            compiled.hub_chain_id,
-            &zeroize::Zeroizing::new([0xCD; 32]),
-            budlum_budl::lms::LmsHeight::H5,
-        );
-        let registry = SchemeStatusRegistry::genesis();
         let (bundle, sorted, _metrics) =
-            prove_universal_light_proof(&compiled, 77, hub_root, &snapshots, &ctx, 12, &registry)
+            prove_universal_light_proof(&compiled, 77, hub_root, &snapshots)
                 .expect("prove real BudAir STARK over 6 modern consensus families");
-        let verified = open_universal_light_proof(
-            &bundle,
-            &compiled.program_hash,
-            45_261,
-            &hub_root,
-            77,
-            &registry,
-        )
-        .expect("verify split-STARK bundle over extended families");
+        let verified =
+            open_universal_light_proof(&bundle, &compiled.program_hash, 45_261, &hub_root, 77)
+                .expect("verify split-STARK bundle over extended families");
         // The epoch binding rejects a declared epoch off the anchor-derived one.
         let mut drifted = bundle.clone();
         drifted.settlement_epoch = 78;
         assert!(
             matches!(
-                open_universal_light_proof(
-                    &drifted,
-                    &compiled.program_hash,
-                    45_261,
-                    &hub_root,
-                    77,
-                    &registry,
-                ),
+                open_universal_light_proof(&drifted, &compiled.program_hash, 45_261, &hub_root, 77,),
                 Err(UlpError::BindingMismatch(_))
             ),
             "a settlement_epoch off the anchor-derived value must be refused"
@@ -1932,14 +1669,7 @@ mod modern_domain_kind_tests {
         let mut forged_root = bundle.clone();
         forged_root.domains_merkle_root = [0xDE; 32];
         assert!(matches!(
-            open_universal_light_proof(
-                &forged_root,
-                &compiled.program_hash,
-                45_261,
-                &hub_root,
-                77,
-                &registry,
-            ),
+            open_universal_light_proof(&forged_root, &compiled.program_hash, 45_261, &hub_root, 77,),
             Err(UlpError::BindingMismatch(_))
         ));
 
@@ -1952,7 +1682,6 @@ mod modern_domain_kind_tests {
                 45_261,
                 &hub_root,
                 77,
-                &registry,
             ),
             Err(UlpError::BindingMismatch(_))
         ));
@@ -1960,14 +1689,7 @@ mod modern_domain_kind_tests {
         let mut forged_pq = bundle.clone();
         forged_pq.all_pq_attested = false;
         assert!(matches!(
-            open_universal_light_proof(
-                &forged_pq,
-                &compiled.program_hash,
-                45_261,
-                &hub_root,
-                77,
-                &registry,
-            ),
+            open_universal_light_proof(&forged_pq, &compiled.program_hash, 45_261, &hub_root, 77,),
             Err(UlpError::BindingMismatch(_))
         ));
 
@@ -1980,7 +1702,6 @@ mod modern_domain_kind_tests {
                 45_261,
                 &hub_root,
                 77,
-                &registry,
             ),
             Err(UlpError::BindingMismatch(_))
         ));
@@ -2001,10 +1722,11 @@ mod modern_domain_kind_tests {
             security_weight: 1_000,
             pq_attested: true,
             outflow_bps: 500,
+            verification_mode: UlpVerificationMode::HubVerified,
         };
         let single_root = ulp_domains_root(std::slice::from_ref(&single));
         let make_vm = || {
-            let mut vm = Vm::new(usize::try_from(ULP_VM_GAS_LIMIT).unwrap_or(usize::MAX));
+            let mut vm = ulp_vm();
             write_u64_cells(&mut vm, compiled1.cells.epoch, 77);
             write_digest_cells(&mut vm, compiled1.cells.hub_checkpoint_root, &[0x99; 32]);
             write_digest_cells(&mut vm, compiled1.cells.domains_merkle_root, &single_root);
@@ -2020,6 +1742,11 @@ mod modern_domain_kind_tests {
             write_u64_cells(&mut vm, dc.security_weight, single.security_weight);
             write_cell(&mut vm, dc.outflow_bps, u64::from(single.outflow_bps));
             write_cell(&mut vm, dc.pq_flag, u64::from(single.pq_attested));
+            write_cell(
+                &mut vm,
+                dc.verification_mode,
+                single.verification_mode.code(),
+            );
             write_digest_cells(&mut vm, dc.state_root, &single.state_root);
             write_digest_cells(&mut vm, dc.event_root, &single.event_root);
             write_digest_cells(&mut vm, dc.anchor_hash, &single.anchor_hash);
@@ -2140,13 +1867,7 @@ mod input_hash_binding_tests {
     /// An honest proven bundle on devnet, with everything the caller needs to
     /// verify it. Kept in one place so both tampering tests start from a
     /// statement that is known good.
-    fn honest_bundle() -> (
-        UniversalLightProofBundle,
-        Hash32,
-        Hash32,
-        u64,
-        SchemeStatusRegistry,
-    ) {
+    fn honest_bundle() -> (UniversalLightProofBundle, Hash32, Hash32, u64) {
         let families = [
             (81_u32, UlpDomainKind::BasedPreconf, 7_100_u64),
             (82_u32, UlpDomainKind::TonCatchain, 8_200_u64),
@@ -2168,37 +1889,30 @@ mod input_hash_binding_tests {
                     security_weight: weight,
                     pq_attested: true,
                     outflow_bps: 400,
+                    verification_mode: UlpVerificationMode::HubVerified,
                 }
             })
             .collect();
 
         let compiled = compile_ulp_program(45_262, snapshots.len()).expect("compile ULP-1");
         let hub_root = [0xAB; 32];
-        let ctx = TickCtx::from_seed(
-            compiled.hub_chain_id,
-            &zeroize::Zeroizing::new([0xCD; 32]),
-            budlum_budl::lms::LmsHeight::H5,
-        );
-        let registry = SchemeStatusRegistry::genesis();
         const CHECKPOINT_HEIGHT: u64 = 25;
         let epoch = ulp_expected_settlement_epoch(45_262, CHECKPOINT_HEIGHT);
-        let (bundle, _sorted, _metrics) = prove_universal_light_proof(
-            &compiled, epoch, hub_root, &snapshots, &ctx, 12, &registry,
-        )
-        .expect("prove ULP-1");
-        (bundle, compiled.program_hash, hub_root, epoch, registry)
+        let (bundle, _sorted, _metrics) =
+            prove_universal_light_proof(&compiled, epoch, hub_root, &snapshots)
+                .expect("prove ULP-1");
+        (bundle, compiled.program_hash, hub_root, epoch)
     }
 
     #[test]
     fn a_tampered_input_hash_is_refused_before_the_stark_opening() {
-        let (bundle, program_hash, hub_root, epoch, registry) = honest_bundle();
-        open_universal_light_proof(&bundle, &program_hash, 45_262, &hub_root, epoch, &registry)
+        let (bundle, program_hash, hub_root, epoch) = honest_bundle();
+        open_universal_light_proof(&bundle, &program_hash, 45_262, &hub_root, epoch)
             .expect("the honest bundle verifies");
 
-        let mut lied = bundle.clone();
+        let mut lied = bundle;
         lied.input_hash = [0x77; 32];
-        let refused =
-            open_universal_light_proof(&lied, &program_hash, 45_262, &hub_root, epoch, &registry);
+        let refused = open_universal_light_proof(&lied, &program_hash, 45_262, &hub_root, epoch);
         assert!(
             matches!(refused, Err(UlpError::BindingMismatch(msg)) if msg.contains("input_hash")),
             "a moved input_hash must be refused as a binding mismatch, got {refused:?}"
@@ -2207,14 +1921,13 @@ mod input_hash_binding_tests {
 
     #[test]
     fn a_tampered_output_hash_is_refused_before_the_stark_opening() {
-        let (bundle, program_hash, hub_root, epoch, registry) = honest_bundle();
-        open_universal_light_proof(&bundle, &program_hash, 45_262, &hub_root, epoch, &registry)
+        let (bundle, program_hash, hub_root, epoch) = honest_bundle();
+        open_universal_light_proof(&bundle, &program_hash, 45_262, &hub_root, epoch)
             .expect("the honest bundle verifies");
 
-        let mut lied = bundle.clone();
+        let mut lied = bundle;
         lied.output_hash = [0x99; 32];
-        let refused =
-            open_universal_light_proof(&lied, &program_hash, 45_262, &hub_root, epoch, &registry);
+        let refused = open_universal_light_proof(&lied, &program_hash, 45_262, &hub_root, epoch);
         assert!(
             matches!(refused, Err(UlpError::BindingMismatch(msg)) if msg.contains("output_hash")),
             "a moved output_hash must be refused as a binding mismatch, got {refused:?}"
@@ -2225,11 +1938,10 @@ mod input_hash_binding_tests {
     fn a_header_field_moved_after_proving_is_refused_by_the_output_hash() {
         // Moving a field the output hash covers, without re-proving, leaves the
         // declared output_hash describing the old statement.
-        let (bundle, program_hash, hub_root, epoch, registry) = honest_bundle();
+        let (bundle, program_hash, hub_root, epoch) = honest_bundle();
         let mut lied = bundle.clone();
         lied.max_outflow_bps = lied.max_outflow_bps.saturating_add(50);
-        let refused =
-            open_universal_light_proof(&lied, &program_hash, 45_262, &hub_root, epoch, &registry);
+        let refused = open_universal_light_proof(&lied, &program_hash, 45_262, &hub_root, epoch);
         assert!(
             matches!(refused, Err(UlpError::BindingMismatch(msg)) if msg.contains("output_hash")),
             "an outflow ceiling moved after proving must be refused, got {refused:?}"
@@ -2237,7 +1949,44 @@ mod input_hash_binding_tests {
 
         // The honest bundle is still accepted: the refusal above is the
         // tampering, not the fixture.
-        open_universal_light_proof(&bundle, &program_hash, 45_262, &hub_root, epoch, &registry)
+        open_universal_light_proof(&bundle, &program_hash, 45_262, &hub_root, epoch)
             .expect("the untouched bundle still verifies");
+    }
+
+    #[test]
+    fn a_bundle_rests_on_its_whole_proof() {
+        // The statement fields are all honest here; only what proves them moves.
+        let (bundle, program_hash, hub_root, epoch) = honest_bundle();
+        let open = |b: &UniversalLightProofBundle| {
+            open_universal_light_proof(b, &program_hash, 45_262, &hub_root, epoch)
+        };
+        open(&bundle).expect("the honest bundle verifies");
+        let refused = |b: &UniversalLightProofBundle, what: &str| {
+            assert!(matches!(open(b), Err(UlpError::ProgramProof(_))), "{what}");
+        };
+
+        // The FRI part sits at the end of the proof.
+        let mut late = bundle.clone();
+        let at = late.proof.proof_bytes.len() - 40;
+        late.proof.proof_bytes[at] ^= 1;
+        refused(&late, "a changed opening");
+
+        let mut empty = bundle.clone();
+        empty.proof.proof_bytes.clear();
+        refused(&empty, "no proof");
+
+        let mut other_program = bundle.clone();
+        other_program.program.pop();
+        refused(&other_program, "another program");
+
+        let mut other_machine = bundle.clone();
+        other_machine.public_inputs.memory_words += 1;
+        other_machine.proof.public_inputs_hash = other_machine.public_inputs.hash();
+        refused(&other_machine, "another memory size");
+
+        let mut failed_run = bundle;
+        failed_run.public_inputs.exit_code = 1;
+        failed_run.proof.public_inputs_hash = failed_run.public_inputs.hash();
+        refused(&failed_run, "a run that failed");
     }
 }

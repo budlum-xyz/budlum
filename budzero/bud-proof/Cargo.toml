@@ -8,6 +8,11 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Prove on all cores. Off by default: the proof is the same either way, and a
+# node must not take every core of its host unless the operator asks for it.
+parallel = ["p3-maybe-rayon/parallel"]
+
 [dependencies]
 bud-vm = { path = "../bud-vm", features = ["experimental"] }
 bud-isa = { path = "../bud-isa", features = ["experimental"] }
@@ -31,6 +36,9 @@ p3-dft = "=0.8.0"
 postcard = { version = "1.0", default-features = false, features = ["alloc"] }
 tracing = "0.1"
 p3-maybe-rayon = "=0.8.0"
+# The hiding proof class draws its masks and salts from a ChaCha generator
+# seeded by the operating system. Same release Plonky3 0.8.0 builds against.
+rand = { version = "0.10.1", default-features = false, features = ["std", "std_rng", "sys_rng"] }
 tiny-keccak = { version = "2.0", features = ["keccak"] }
 
 [[bench]]

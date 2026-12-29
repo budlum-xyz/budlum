@@ -77,10 +77,8 @@ impl ParallelSchedulerPolicy {
     }
 
     /// Returns `true` when cross-tx access-set wave scheduling is active.
-    ///
-    /// Convenience: queried by `execute_block_with_policy` and readiness probes.
     #[must_use]
-    pub const fn scheduler_active(&self) -> bool {
+    pub(crate) const fn scheduler_active(&self) -> bool {
         if self.chain_id == budlum_uel_abi::BUDLUM_DEVNET_CHAIN_ID {
             return true;
         }
@@ -167,7 +165,7 @@ impl AccessSet {
 /// block end, outside the per-transaction path. Every other type falls back
 /// to [`AccessSet::global`] until its effects are written out here.
 #[must_use]
-pub fn access_set(tx: &Transaction) -> AccessSet {
+pub(crate) fn access_set(tx: &Transaction) -> AccessSet {
     match tx.tx_type {
         TransactionType::Transfer if tx.from != Address::zero() && tx.authorization.is_none() => {
             let mut writes = BTreeSet::new();
@@ -349,8 +347,7 @@ fn touched_addresses(set: &AccessSet) -> BTreeSet<Address> {
 ///
 /// The resulting `AccountState` is byte-identical to sequential block-order
 /// execution.
-/// WIRING: entry point for the coordinator's parallel block execution path.
-pub fn execute_planned_block(
+pub(crate) fn execute_planned_block(
     state: &mut AccountState,
     txs: &[Transaction],
     block_stm: BlockStmConfig,
@@ -519,6 +516,7 @@ fn isolated_transfer_state(base: &AccountState, tx: &Transaction) -> AccountStat
     local.base_fee = base.base_fee;
     local.current_block_height = base.current_block_height;
     local.current_block_unix_secs = base.current_block_unix_secs;
+    local.current_block_producer = base.current_block_producer;
     if let Some(sender) = base.accounts.get(&tx.from) {
         local.accounts.insert(tx.from, sender.clone());
     }
@@ -559,6 +557,7 @@ pub fn execute_block_checked(
 ) -> BudlumResult<ScheduleReport> {
     Executor::check_block_contract_gas(transactions)?;
     let mut candidate = state.clone();
+    candidate.current_block_producer = block_producer.copied();
     let sets: Vec<AccessSet> = transactions.iter().map(access_set).collect();
     let schedule = plan(&sets);
     let mut report = ScheduleReport {

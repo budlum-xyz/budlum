@@ -16,7 +16,7 @@ Budlum Explorer patches Gecko and asks the `budlum-explorer` crate for every dec
 ## Why the tooling layer is not shell
 
 In the Firefox derivatives studied as references, the patch tooling is shell
-throughout. The concrete measured problem is `check-patchfail.sh` in those
+throughout. The concrete measured problem is the patch-failure check script in those
 repositories:
 
 ```sh

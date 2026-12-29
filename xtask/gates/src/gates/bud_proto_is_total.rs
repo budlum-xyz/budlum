@@ -17,7 +17,7 @@
 //! 2. **A field numbered twice** inside one message, and **a field number
 //!    reused after deletion**, which the file records as `reserved`.
 //! 3. **A BOF-1 field in the proto.** The object header is canonical in
-//!    `src/bud/bof1.rs`; a `magic`, `flags` or `payload` field here
+//!    `crates/bud-core/src/bof1.rs`; a `magic`, `flags` or `payload` field here
 //!    would be a second encoding of it, and the first time the two disagreed
 //!    the network would have two objects with one name. `version` is
 //!    deliberately *not* on that list: BOF-1's `version` is the object
@@ -161,7 +161,7 @@ fn check_forbidden_fields(messages: &BTreeMap<String, Message>) -> String {
                 let _ = writeln!(
                     forbidden,
                     "  {name}.{field} is a BOF-1 header field: the object's header is \
-                     canonical in src/bud/bof1.rs"
+                     canonical in crates/bud-core/src/bof1.rs"
                 );
             }
             if PRESENTATION.iter().any(|p| lower.contains(p)) {

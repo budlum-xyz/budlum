@@ -54,10 +54,8 @@ mod single_definition_tests {
     /// `Address` carries a hand-written `Serialize` that writes a bare hex
     /// string. A `#[derive(Serialize)]` on the same `[u8; 32]` newtype would
     /// instead write a 32-element array, and every stored record and RPC reply
-    /// would change shape while the type still compared equal. That is not
-    /// hypothetical: `budzero/verifier-registry/src/address.rs` defines exactly
-    /// such a derived twin today. Pinning the string here means a future dedup
-    /// that swaps in the derived form fails a test instead of the database.
+    /// would change shape while the type still compared equal. Pinning the
+    /// string here means such a swap fails a test instead of the database.
     #[test]
     fn address_json_is_a_hex_string_not_a_byte_array() {
         let addr = Address::from([0xabu8; 32]);

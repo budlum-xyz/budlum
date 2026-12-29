@@ -29,7 +29,7 @@ const BLIND_COMPUTE_SCOPE_TAG: &[u8] = b"BDLM_BLIND_COMPUTE_SCOPE_V1";
 /// Compute the canonical scope digest linking a sealed dataset consent grant
 /// to a target AI model and its quantized inference input commitment.
 #[must_use]
-pub fn blind_compute_scope_tag(
+pub(crate) fn blind_compute_scope_tag(
     model_id: &AiModelId,
     request_input_commitment: &[u8; 32],
 ) -> [u8; 32] {
@@ -145,10 +145,11 @@ pub fn verify_compute_without_seeing(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai::execution::guest::encode_input_limbs;
+    use crate::ai::execution::guest::encode_output_limbs;
     use crate::ai::execution::{
-        encode_input_limbs, encode_output_limbs, guest_program_for_model, matmul_program_hash,
-        prove_mlp_inference, verify_execution_proof_structural_with_model, weights_digest,
-        FixedPointMlpSpec,
+        guest::prove_mlp_inference, guest_program_for_model, matmul_program_hash,
+        verify_execution_proof_structural_with_model, weights_digest, FixedPointMlpSpec,
     };
     use crate::ai::types::{
         canonical_output_commitment, AiModelId, AiModelSpec, AiRequestId, BoundedBytes,
@@ -280,7 +281,7 @@ mod tests {
             .public_inputs
             .as_ref()
             .expect("public inputs")
-            .to_execution_inputs();
+            .to_execution_inputs([0; 4]);
         let mut deletions = DeletionSet::default();
         assert_eq!(bundle.request.input_commitment, proof.input_commitment);
         assert_eq!(bundle.result.output_commitment, proof.output_commitment);

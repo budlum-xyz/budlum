@@ -12,6 +12,7 @@ use super::{
     open_offline, open_spool, spool_object, spool_path, view_local, write_container, write_out,
     OfflineIndex, Presentation,
 };
+use budlum_core::bud::armor::{is_armored, read as read_armor, Armor};
 use budlum_core::bud::bof1::Header;
 use budlum_core::bud::client;
 use budlum_core::bud::content_id::{ContentIdKind, ContentKey};
@@ -19,6 +20,7 @@ use budlum_core::bud::fountain::FountainError;
 use budlum_core::bud::limits::BudLimits;
 use budlum_core::bud::meter::Meter;
 use budlum_core::bud::pipeline::PipelineError;
+use budlum_core::bud::segment::SegmentStreamCommitter;
 use budlum_core::bud::text::{read_text_stream, write_text_stream, TextObject, TEXT_MAGIC};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -126,6 +128,111 @@ fn read_path(path: &Path, spool_dir: &Path) -> Result<(File, TextObject, TempFil
     Ok((file, text, guard))
 }
 
+/// `text <target> --armor <name>`: the object's bytes in that alphabet, to
+/// `out` or to standard output. Of a public QR video the video itself is
+/// written, without the object's header: on one scene that is one line.
+pub(crate) fn print_armor(
+    s: &Session,
+    object: &ObjectKey,
+    armor: Armor,
+    out: Option<&Path>,
+) -> Result<(), String> {
+    std::fs::create_dir_all(&s.state_dir).map_err(|e| format!("{}: {e}", s.state_dir.display()))?;
+    let spool = spool_path(&s.state_dir, "text", object);
+    let _guard = TempFile::new(&spool);
+    let (mut file, record) = spool_object(s, object, &spool)?;
+    if record.codec == bud_codec::QRV {
+        let mut head = Vec::new();
+        Read::by_ref(&mut file)
+            .take(4096)
+            .read_to_end(&mut head)
+            .map_err(|e| e.to_string())?;
+        let (_, used) = Header::decode_prefix(&head).map_err(|e| format!("{e:?}"))?;
+        file.seek(SeekFrom::Start(used as u64))
+            .map_err(|e| e.to_string())?;
+    }
+    let mut reader = BufReader::new(file);
+    match out {
+        Some(out) => write_out(out, |w| {
+            let mut counted = Counted {
+                inner: w,
+                written: 0,
+            };
+            armor
+                .write(&mut reader, &mut counted)
+                .map_err(|e| e.to_string())?;
+            Ok(counted.written)
+        })
+        .map(|len| println!("wrote {len} text bytes to {}", out.display())),
+        None => {
+            let stdout = std::io::stdout();
+            let mut w = BufWriter::new(stdout.lock());
+            armor
+                .write(&mut reader, &mut w)
+                .map_err(|e| e.to_string())?;
+            w.flush().map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// The bytes an armored text at `input` carries, in a spool file; nothing
+/// when the text is not armored.
+fn read_armored(input: &Path, spool_dir: &Path) -> Result<Option<(File, u64, TempFile)>, String> {
+    if input.as_os_str() == "-" || !input.is_file() {
+        return Ok(None);
+    }
+    let bad = |e: String| format!("{}: {e}", input.display());
+    let mut text = BufReader::new(File::open(input).map_err(|e| bad(e.to_string()))?);
+    if !is_armored(text.fill_buf().map_err(|e| bad(e.to_string()))?) {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(spool_dir).map_err(|e| format!("{}: {e}", spool_dir.display()))?;
+    let spool = spool_dir.join(format!(".bud-text-import-{}", std::process::id()));
+    let guard = TempFile::new(&spool);
+    let mut file = open_spool(&spool)?;
+    let len = {
+        let mut w = BufWriter::new(&mut file);
+        let (_, len) = read_armor(&mut text, &mut w).map_err(|e| bad(e.to_string()))?;
+        w.flush().map_err(|e| e.to_string())?;
+        len
+    };
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    Ok(Some((file, len, guard)))
+}
+
+/// The object whose bytes `file` holds, as a text names it.
+fn object_in(file: &mut File, len: u64) -> Result<TextObject, String> {
+    let mut head = Vec::new();
+    Read::by_ref(file)
+        .take(4096)
+        .read_to_end(&mut head)
+        .map_err(|e| e.to_string())?;
+    let (header, _) = Header::decode_prefix(&head).map_err(|e| format!("the bytes: {e:?}"))?;
+    let profile = header
+        .profile()
+        .ok_or("the text names an unregistered profile")?;
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    let mut committer =
+        SegmentStreamCommitter::new(len, &profile).ok_or("no object is as long as the text's")?;
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        committer
+            .push(buf.get(..n).unwrap_or_default())
+            .map_err(|e| format!("{e:?}"))?;
+    }
+    let commitment = committer.finish().map_err(|e| format!("{e:?}"))?;
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    Ok(TextObject {
+        header,
+        object_len: len,
+        commitment,
+    })
+}
+
 /// The directory beside `path`, where its bases are looked for.
 fn beside(path: &Path) -> PathBuf {
     path.parent()
@@ -179,8 +286,28 @@ pub(crate) fn import(
     check: &ImportCheck<'_>,
     out: &Path,
 ) -> Result<u64, String> {
-    let (file, text, guard) = read_path(input, &s.state_dir)?;
     let dir = beside(input);
+    let (file, text, guard) = match read_armored(input, &s.state_dir)? {
+        Some((mut file, len, guard)) => {
+            let mut magic = [0u8; budlum_core::bud::film::MAGIC.len()];
+            let film = len >= magic.len() as u64
+                && file.read_exact(&mut magic).is_ok()
+                && magic == budlum_core::bud::film::MAGIC;
+            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            if film {
+                // A QR video under its own name: it holds its content.
+                let expect = match check {
+                    ImportCheck::Offline(expect) => Some(*expect),
+                    ImportCheck::Online(_) => None,
+                };
+                let spool = guard.0.clone().ok_or("the spool has no path")?;
+                return write_out(out, |w| s.play_text(&spool, expect.as_ref(), w));
+            }
+            let text = object_in(&mut file, len)?;
+            (file, text, guard)
+        }
+        None => read_path(input, &s.state_dir)?,
+    };
     let len = match check {
         ImportCheck::Offline(expect) => {
             if text.commitment != *expect {
