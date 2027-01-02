@@ -54,6 +54,12 @@ jobs:
     # eight waves. (GitHub's concurrent-job limit, not this number, decides
     # how many actually start together; the queue behind it is the same work.)
     #
+    # MEASURED 2027-01-02: that limit is 20 for the whole organization, and
+    # the queue behind it is everybody's. These shards and those of Security
+    # Hardening held 18 of the 20 machines, and the website and budlum.xyz
+    # waited more than an hour and a half for one. A shard takes three to six
+    # hours, so 8 at a time end within the day and 12 machines stay free.
+    #
     # MEASURED 2026-12-12 and 2026-12-19: half of the shards hit the cap,
     # because every mutant paid for the whole suite. The first test that fails
     # is now the last one that runs (nextest), and
@@ -63,7 +69,7 @@ jobs:
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      max-parallel: 32
+      max-parallel: 8
       matrix:
         shard_index:
           [
